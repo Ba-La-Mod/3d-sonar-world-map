@@ -13,7 +13,7 @@ internal sealed class SonarView : IDisposable
 	// 航線：Path 至少兩點（地圖座標，由 A 往 B）；On＝跟所在站點相連；Flow 1＝往 B 流、-1＝往 A 流；Length＝官方距離（刻度用）
 	internal struct Route { internal Vector2[] Path; internal bool On, Passed; internal int Flow; internal float Length; }   // Passed＝走過的航線
 	// 移動中的派系潛艇：Vis＝出現程度（桌緣、啟動波）
-	internal struct Traveler { internal Vector2 Pos, Heading; internal Color Color; internal bool Attack; internal float Vis; }
+	internal struct Traveler { internal Vector2 Pos, Heading; internal Color Color; internal bool Attack, Flash; internal float Vis; }   // Attack＝衝著玩家來的（紅）；Flash＝官方任務圖示設了 pulsate（會閃）
 	internal readonly List<Route> Routes2 = new List<Route>();
 	internal readonly List<Traveler> Travelers = new List<Traveler>();
 	internal const float W = Top / 2.9f;                         // 網頁 1 單位＝多少地圖單位（網頁立柱高 2.9）
@@ -484,7 +484,7 @@ internal sealed class SonarView : IDisposable
 		Set("RadColor", RadiationColor.X, RadiationColor.Y, RadiationColor.Z, RadWidth);
 		Set("Boot", BootAge, TerrainK, 1f / Math.Max(1f, TableSize), TableUnits);
 		if (RadField != null && !RadField.IsDisposed) { effect.Parameters["Tex"].SetValue(RadField); }
-		Set("Cam", tx + dist * cp * sy, dist * sp, tz + dist * cp * cy, 0.5f * Zoom);   // w＝聲納範圍＝偵測範圍（照網頁 5 單位＝刻度圈第二圈，之後到 7.5 淡完；跟著地圖縮放）
+		Set("Cam", tx + dist * cp * sy, dist * sp, tz + dist * cp * cy, 1.0f * Zoom);   // w＝聲納範圍＝偵測範圍（照網頁 10 單位，之後到 15 淡完；12-21 改成原本的兩倍；跟著地圖縮放）
 		Set("Fog", FogTurned, FogPing, 0f, 0f);
 		Set("Px", 0f, 0f, 0f, 0f);
 
@@ -526,7 +526,7 @@ internal sealed class SonarView : IDisposable
 			foreach (Traveler v in Travelers)
 			{
 				if (v.Vis <= 0.01f) { continue; }
-				float pulse = v.Attack ? 0.55f + 0.45f * MathF.Sin(t * 6f) : 0.8f, beam = 0.75f * v.Vis * (v.Attack ? 0.6f + 0.4f * MathF.Sin(t * 6f) : 1f);
+				float pulse = v.Flash ? 0.55f + 0.45f * MathF.Sin(t * 6f) : v.Attack ? 0.95f : 0.8f, beam = 0.75f * v.Vis * (v.Flash ? 0.6f + 0.4f * MathF.Sin(t * 6f) : 1f);
 				Color ec = v.Color; ec.A = (byte)(MathHelper.Clamp(v.Vis * pulse, 0f, 1f) * 255f);
 				if (EdgeAt(v.Pos) > 0.01f) { Hull(v.Pos, top, v.Heading, 0.5f * w, 8, 1f); DrawHull(true, 0.85f * v.Vis, ec, v.Color.ToVector3() * beam, ui); }
 			}

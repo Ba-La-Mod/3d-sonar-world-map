@@ -24,6 +24,8 @@ namespace Ba.MainMenu
             ("準備確認維持原版：", "Ready check stays vanilla: "),
             ("大地圖圖示出錯（照原版畫這個圖示）：", "Map icon error (this icon is drawn the vanilla way): "),
             ("六角框淡出掛不上（照原版畫）：", "Selection frame fade could not be attached (drawn the vanilla way): "),
+            ("桌面外的站點掛不上（桌外可能留有圖示）：", "Could not hide stations outside the table (icons may remain outside it): "),
+            ("畫面外箭頭掛不上（照原版畫）：", "Off-screen arrows could not be hidden (drawn the vanilla way): "),
             ("歐羅巴之眼不畫，地圖照常：", "Eye of Europa icon skipped, the map still works: "),
             ("（", " ("), ("）：", "): "), ("）", ")"), ("：", ": "),
         };

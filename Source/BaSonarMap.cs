@@ -26,7 +26,7 @@ internal static partial class BaSonarMap
 	private static Map map;                     // 目前這張地圖
 	private static float yaw, pitch = 0.72f, waiting, pingTimer;   // 預設俯角照網頁 0.72
 	private static float rightMoved; private static bool rightDragged; private static int rightUpFrames; private static Vector2? midAnchor;   // 右鍵拖曳旋轉、中鍵拖曳縮放
-	// 鏡頭（照網頁）：zm＝滾輪目標（0.34～1.9），tableScale＝min(1,zm) 地圖在桌上的比例，push＝max(1,zm) 鏡頭往前推；camTarget＝鏡頭看的點（桌面單位）
+	// 鏡頭（照網頁）：zm＝滾輪目標（0.5～1.9；0.5＝最遠剛好到第一圈，照網頁），tableScale＝min(1,zm) 地圖在桌上的比例，push＝max(1,zm) 鏡頭往前推；camTarget＝鏡頭看的點（桌面單位）
 	private static float zm = 1f, zt, tableScale = 1f, push = 1f; private static Vector2 camTarget, camTargetGoal; private static Location shownHere;
 	// 圓桌排法（照網頁）：站點的桌面位置、鏡頭焦點（桌面座標，可以拖到帶子外的空處）
 	private static SnakeLayout layout; private static readonly Dictionary<Location, Vector2> disp = new Dictionary<Location, Vector2>();
@@ -194,7 +194,7 @@ internal static partial class BaSonarMap
 		fogFresh = !lines;
 		float zoom = m.zoom;
 		savedIndicator = m.currLocationIndicatorPos;
-		savedLocations.Clear(); savedSegments.Clear(); savedScreen.Clear(); iconCursor = 0; iconLast = null; mapRectAt = rect.Location.ToVector2();
+		savedLocations.Clear(); savedSegments.Clear(); savedScreen.Clear(); iconCursor = 0; rectCursor = 0; iconLast = null; iconHidden = null; shortLoc = null; mapRectAt = rect.Location.ToVector2();
 		swapped = true; swappedLines = lines; float top = view.TopH;
 		if (lines)
 		{
@@ -420,8 +420,8 @@ internal static partial class BaSonarMap
 	private static void ZoomAt(float v, Vector2 mouse)
 	{
 		if (view == null) { return; }
-		if (over) { over = false; v = Math.Max(v, 0.34f); }                 // 用滾輪就離開「看整張戰役」
-		float old = Math.Max(1f, zm); zm = MathHelper.Clamp(v, 0.34f, 1.9f); zt = 0.8f; float now = Math.Max(1f, zm);
+		if (over) { over = false; v = Math.Max(v, 0.5f); }                 // 用滾輪就離開「看整張戰役」
+		float old = Math.Max(1f, zm); zm = MathHelper.Clamp(v, 0.5f, 1.9f); zt = 0.8f; float now = Math.Max(1f, zm);
 		if (now <= 1.001f) { camTargetGoal = Vector2.Zero; return; }
 		Vector2 p = view.TablePoint(mouse); camTargetGoal = p + (camTargetGoal - p) * (old / now);
 		if (camTargetGoal.Length() > 0.9f) { camTargetGoal *= 0.9f / camTargetGoal.Length(); }
@@ -500,7 +500,7 @@ internal static partial class BaSonarMap
 	}
 
 	// ───── 戰爭迷霧（照網頁）─────
-	// 每個看得到的站點（照原版規則）是一個視野來源：去過的站周圍 5 單位全開、到 7.5 淡完（＝聲納範圍、刻度圈第二到第三圈）；
+	// 每個看得到的站點（照原版規則）是一個視野來源：去過的站周圍 10 單位全開、到 15 淡完（＝聲納範圍；12-21 使用者要原本 5／7.5 的兩倍，相鄰站 5／10）；
 	// 相鄰但沒去過的站 2.5 全開、到 5 淡完。貼圖 G＝該打開的視野（fogTarget）、B＝已經打開的（fogBase）。
 	// 新的區域像即時戰略遊戲那樣由聲納掃出來：到站後第一次打開地圖，等開機演出跑完發一次主動聲納，
 	// 聲納波推到、或順時針掃描線掃過的地方才打開（著色器），站點圖示也是那一刻才出現（這裡用同一條公式算）。
@@ -511,7 +511,7 @@ internal static partial class BaSonarMap
 	private static float[] fogBase, fogTarget; private static Microsoft.Xna.Framework.Graphics.PackedVector.HalfVector4[] fogData;
 	private static bool fogOn = true, fogBypass, fogDirty, fogPending, fogReveal; private static int fogSig = -1;
 	private static double fogT0; private static float fogFront;
-	private const float FogSlope = 8.93f, FogSeen = 10.71f, FogNear = 8.21f, FogTurn = 11.4f;   // 斜率、兩種視野大小（照網頁，單位 W）、掃描線一圈的秒數
+	private const float FogSlope = 17.86f, FogSeen = 21.43f, FogNear = 16.43f, FogTurn = 11.4f;   // 斜率、兩種視野大小（照網頁，單位 W）、掃描線一圈的秒數
 	private static string fogKey = "\u0001"; private static readonly HashSet<int> fogKnown = new HashSet<int>(), fogKnownBeen = new HashSet<int>();   // 這張地圖上次已經亮著的站點：重建時直接亮，不重播
 
 	// 這個站點現在畫不畫：迷霧關掉＝全部畫；開著＝聲納掃到了才畫

@@ -22,6 +22,10 @@ internal static partial class BaSonarMap
 
 	private static bool IsMoving(Mission m) => m?.Prefab != null && m.Prefab.TimeLimitWorldSteps > 0;
 	private static bool IsAttack(Mission m) => IsMoving(m) && m.Prefab.Type.Value != null && m.Prefab.Type.Value.Contains("attack", StringComparison.OrdinalIgnoreCase);
+	// 「玩家的站點」：DLC 的玩家哨站（站點類型有 ShowOffScreenIndicator），或玩家目前投靠的陣營（聲望最高的那個）的站點
+	private static bool IsPlayers(Location l) { try { return l != null && ((l.Type?.ShowOffScreenIndicator ?? false) || (l.Faction != null && Faction.GetPlayerAffiliationStatus(l.Faction) == FactionAffiliation.Positive)); } catch { return false; } }
+	private static bool HitsPlayer(Mission m) => IsAttack(m) && IsPlayers(m.Destination);          // 衝著玩家來的攻擊：才標紅、才掛「遭襲」；NPC 互打照陣營色
+	private static bool Flashes(Mission m) => m?.Prefab != null && m.Prefab.PulsateMapIcon;         // 官方任務圖示設了 pulsate 的才閃（不寫死任務名稱）
 
 	// 一秒最多算一次（任務只在回合之間變）
 	private static void UpdateMarks(Map m, Location here)
@@ -32,7 +36,7 @@ internal static partial class BaSonarMap
 		{
 			foreach (Map.MissionIcon icon in c.MissionIcons)
 			{
-				Mission ms = icon.Mission; if (!IsAttack(ms)) { continue; }
+				Mission ms = icon.Mission; if (!HitsPlayer(ms)) { continue; }
 				Location d = ms.Destination; if (d == null || marks.ContainsKey(d)) { continue; }
 				marks[d] = new Mark { Kind = 4, Code = "A-" + (++na), Attack = ms };
 			}
@@ -85,6 +89,7 @@ internal static partial class BaSonarMap
 	private static readonly List<TravelItem> travels = new List<TravelItem>();
 	private static readonly HashSet<Sprite> movingIcons = new HashSet<Sprite>();   // 移動中潛艇的官方圖示（不畫，由全息模型取代）
 	private static readonly Dictionary<LocationConnection, Vector2[]> paths = new Dictionary<LocationConnection, Vector2[]>();
+	private static readonly List<(Vector2 P, Color C, bool Flash)> rimHints = new List<(Vector2, Color, bool)>();   // 桌外提示（桌面座標、顏色、會不會閃）
 
 	private static Vector2[] PathOf(LocationConnection c)
 	{
@@ -121,6 +126,23 @@ internal static partial class BaSonarMap
 			bool on = a == here || b == here;
 			view.Routes2.Add(new SonarView.Route { Path = PathOf(c), On = on, Passed = c.Passed, Flow = a == here ? 1 : b == here ? -1 : 0, Length = c.Length });
 		}
+		// 桌外提示：衝著玩家來的潛艇、玩家自己的哨站在桌面外時，沿桌緣畫同色箭頭（原版是在螢幕左右兩側放圖示）
+		rimHints.Clear(); EnsureShortcutPatch();
+		try
+		{
+			foreach (LocationConnection c in m.Connections)
+			{
+				foreach (Map.MissionIcon icon in c.MissionIcons)
+				{
+					Mission ms = icon.Mission; if (!HitsPlayer(ms) || ms.Locations == null || ms.Locations.Length < 2) { continue; }
+					Location from = ms.Locations[0], to = ms.Locations[1]; if (from == null || to == null || from == to) { continue; }
+					Vector2 hp = Along(from, to, MathHelper.Lerp(0.15f, 0.85f, icon.PositionBetweenLocations));
+					if (view.EdgeAt(hp) <= 0f) { rimHints.Add((hp, new Color(245, 105, 105), Flashes(ms))); }
+				}
+			}
+			foreach (Location l in m.Locations) { if (l.Type != null && l.Type.ShowOffScreenIndicator && l.Discovered) { Vector2 hp = D(l); if (view.EdgeAt(hp) <= 0f) { Color hc = l.Type.SpriteColor; if (hc.A < 40) { hc = CurColor; } rimHints.Add((hp, hc, false)); } } }
+		}
+		catch { }
 		// 移動中的派系潛艇：只畫全息模型（官方的潛艇圖示不畫，不再重疊）
 		view.Travelers.Clear(); travels.Clear(); movingIcons.Clear();
 		foreach (LocationConnection c in m.Connections)
@@ -136,16 +158,17 @@ internal static partial class BaSonarMap
 				if (ms.Prefab.MapIcon != null) { movingIcons.Add(ms.Prefab.MapIcon); }
 				Color col = ms.Prefab.MapIconColor;
 				if (col == Color.White && ms is SubmarineEncounterMission se && !se.Faction.IsEmpty && campaign.GetFaction(se.Faction) is Faction f) { col = f.Prefab.IconColor; }
-				bool atk = IsAttack(ms); if (atk) { col = new Color(245, 105, 105); }
+				bool atk = HitsPlayer(ms); if (atk) { col = new Color(245, 105, 105); }
 				string code = atk && ms.Destination != null && marks.TryGetValue(ms.Destination, out Mark mk) ? mk.Code : null;
-				view.Travelers.Add(new SonarView.Traveler { Pos = p, Heading = q - p, Color = col, Attack = atk, Vis = vis });
+				view.Travelers.Add(new SonarView.Traveler { Pos = p, Heading = q - p, Color = col, Attack = atk, Flash = Flashes(ms), Vis = vis });
 				travels.Add(new TravelItem { Ms = ms, From = from, To = to, Pos = p, U = u, Vis = vis, Col = col, Attack = atk, Code = code });
 			}
 		}
 	}
 
 	// ───── 原版圖示：照網頁染色、照透視縮放、桌緣外淡出、開機時從上方落下 ─────
-	private static int iconCursor; private static Location iconLast; private static float iconLastPx, iconLastA; private static Vector2 iconLastPos;
+	private static Location shortLoc; private static float shortPx; private static Vector2 shortPos;   // 最後一個真的畫出來的站點圖示（DLC 捷徑小門要貼在它右下角）
+	private static int iconCursor, rectCursor; private static Location iconLast, iconHidden; private static float iconLastPx, iconLastA; private static Vector2 iconLastPos;
 	private static readonly List<Vector2> savedScreen = new List<Vector2>();
 	private static Vector2 mapRectAt;
 
@@ -164,9 +187,10 @@ internal static partial class BaSonarMap
 			Location l = savedLocations[k].Item1;
 			if (l.Type == null || (l.Type.Sprite != s && l.Type.RadiationSprite != s) || Vector2.DistanceSquared(savedScreen[k], pos) > 4f) { continue; }
 			iconCursor = k + 1; Vector2 real = D(l);
-			if (!Vis(l)) { iconLast = null; return; }                          // 迷霧還沒開到這個站點：先不畫
+			iconHidden = null; shortLoc = null;
+			if (!Vis(l)) { iconLast = null; iconHidden = l; return; }           // 迷霧還沒開到這個站點：先不畫
 			float bn = view.BornAt(real), a = view.EdgeAt(real); iconLast = null;
-			if (a * bn <= 0f) { return; }
+			if (a * bn <= 0f) { iconHidden = l; return; }
 			bool cur = l == shownHere, on = neighbours.Contains(l) && !cur;
 			float e2 = 1f - (1f - bn) * (1f - bn), zz = 0.35f + 0.65f * e2 + 0.12f * MathF.Sin(MathHelper.Pi * bn), K = view.PinScale;
 			bool hot = on || cur, been = l.Visited;
@@ -176,7 +200,7 @@ internal static partial class BaSonarMap
 			Color tint = cur ? new Color(159, 240, 212) : been ? new Color(128, 206, 175) : on ? Color.White : new Color(220, 230, 227);
 			float alpha = a * (hot ? 1f : been ? 0.8f : 0.45f) * bn * pa;
 			s.Draw(sb, p, tint * alpha, rot, px / Math.Max(1f, Math.Max(s.size.X, s.size.Y)), fx, depth);
-			iconLast = l; iconLastPx = px; iconLastPos = p; iconLastA = a * (hot ? 1f : been ? 0.7f : 0.4f) * bn * pa;
+			iconLast = l; iconLastPx = px; iconLastPos = p; shortLoc = l; shortPx = px; shortPos = p; iconLastA = a * (hot ? 1f : been ? 0.7f : 0.4f) * bn * pa;
 			return;
 		}
 		if (iconLast?.Faction?.Prefab is FactionPrefab fp && s == (fp.IconSmall ?? fp.Icon))      // 派系標誌：圖示左下（網頁 em）
@@ -185,7 +209,68 @@ internal static partial class BaSonarMap
 			s.Draw(sb, iconLastPos + new Vector2(-0.62f, 0.55f) * em, c * iconLastA, rot, em / Math.Max(1f, Math.Max(s.size.X, s.size.Y)), fx, depth);
 			iconLast = null; return;
 		}
+		if (iconHidden?.Faction?.Prefab is FactionPrefab hp && s == (hp.IconSmall ?? hp.Icon)) { iconHidden = null; return; }   // 站點圖示沒畫（桌面外、迷霧裡）：派系標誌也不畫，不會單獨留在桌子外面
 		s.Draw(sb, pos, c, rot, scale, fx, depth);
+	}
+
+	// 桌面外、迷霧還沒掃到、開機還沒長到的站點：讓官方當成「不在畫面裡」，整個站點都跳過
+	// （站點圖示、派系標誌、DLC 掛在每個站點上的圖示例如捷徑，都不會留在圓桌外面），照網頁
+	internal static bool StationRect(ref Rectangle rect, Rectangle src)
+	{
+		if (!rect.Intersects(src)) { return false; }
+		try
+		{
+			if (!drawing || view == null || map == null) { return true; }
+			float cx = src.X + src.Width / 2, cy = src.Y + src.Width / 2;      // 官方：X＝(int)站點畫面位置 − 寬/2，Y 也是用寬
+			for (int k = rectCursor; k < savedLocations.Count && k < savedScreen.Count; k++)
+			{
+				Vector2 at = savedScreen[k]; if (MathF.Abs(at.X - cx) > 2.5f || MathF.Abs(at.Y - cy) > 2.5f) { continue; }
+				rectCursor = k + 1; Location l = savedLocations[k].Item1; Vector2 real = D(l);
+				return Vis(l) && view.EdgeAt(real) * view.BornAt(real) > 0f;
+			}
+		}
+		catch { }
+		return true;
+	}
+	private static readonly MethodInfo rectIntersects = AccessTools.Method(typeof(Rectangle), "Intersects", new[] { typeof(Rectangle) });
+	private static IEnumerable<CodeInstruction> RectTranspiler(IEnumerable<CodeInstruction> ins)
+	{
+		MethodInfo t = AccessTools.Method(typeof(BaSonarMap), nameof(StationRect)); int n = 0;
+		foreach (CodeInstruction c in ins)
+		{
+			if (rectIntersects != null && (c.opcode == OpCodes.Callvirt || c.opcode == OpCodes.Call) && c.operand is MethodInfo mi && mi == rectIntersects) { c.opcode = OpCodes.Call; c.operand = t; n++; }
+			yield return c;
+		}
+		if (n != 1) { throw new InvalidOperationException("官方判斷站點在不在畫面裡的寫法變了（" + n + "）"); }
+	}
+	private static bool OffScreenPrefix() => !drawing;                     // 官方貼在螢幕左右兩邊的「畫面外任務／站點」圖示：不畫；衝著玩家來的潛艇和玩家哨站改用桌緣的同色箭頭（DrawMarks 最後）
+	// DLC（Home & Harbor）的捷徑小門圖示：原本貼在「站點＋(20,20)×原版縮放」、大小也乘原版縮放；改成貼在我們站點圖示的右下角、大小跟著站點圖示（派系標誌在左下）。
+	// 只改它拿到的位置和縮放，滑鼠提示和點擊照它自己的算法走。
+	private static Harmony marksHarmony; private static int shortcutTries; private static bool shortcutDone; private static double shortcutAt = -99;
+	private static void EnsureShortcutPatch()
+	{
+		if (shortcutDone || marksHarmony == null || shortcutTries >= 5 || Timing.TotalTime - shortcutAt < 2.0) { return; }   // 找 DLC 的類別要掃過所有組件，不便宜：兩秒試一次、最多五次，沒裝 DLC 就不再找
+		shortcutAt = Timing.TotalTime;
+		shortcutTries++;
+		try
+		{
+			Type st = AccessTools.TypeByName("HomeAndHarbor.LocationShortcutManager"); if (st == null) { return; }   // 沒裝 DLC：之後再試幾次就不試了
+			MethodInfo mi = AccessTools.Method(st, "OnDrawMapLocation"); shortcutDone = true; if (mi == null) { return; }
+			marksHarmony.Patch(mi, new HarmonyMethod(AccessTools.Method(typeof(BaSonarMap), nameof(ShortcutPrefix))));
+		}
+		catch (Exception e) { shortcutDone = true; Ba.MainMenu.BaLog.LogError("DLC 捷徑圖示掛不上（照 DLC 原本的位置畫）：" + e.Message); }
+	}
+	private static bool ShortcutPrefix(Location location, ref Vector2 mapIconPosition, ref float zoom)
+	{
+		try
+		{
+			if (!drawing || view == null || map == null) { return true; }
+			if (shortLoc != location) { return false; }                      // 這個站點的圖示沒畫出來（桌面外、迷霧裡）：小門也不畫
+			float em = shortPx * 0.72f / 1.25f, z = em / 42f; if (z <= 0f) { return false; }   // 42＝小門圖示 48 像素 × DLC 的 0.875
+			Vector2 want = shortPos + new Vector2(0.62f, 0.55f) * em; zoom = z; mapIconPosition = want - new Vector2(20f, 20f) * z;
+		}
+		catch { }
+		return true;
 	}
 
 	// 航線上的官方圖示（信標站、獵場、封鎖、耐壓、任務潛艇）：照透視縮放、桌緣外淡出
@@ -199,14 +284,22 @@ internal static partial class BaSonarMap
 		if (!drawing || view == null || map == null || map.zoom <= 0f) { s.Draw(sb, pos, c, rot, scale, fx, depth); return; }
 		if (movingIcons.Contains(s)) { return; }   // 移動中的派系潛艇只畫全息模型
 		if (curConn != null && !RouteShown(map, curConn)) { return; }   // 沒畫出來的航線，上面的圖示也不畫
+		float grow = 1.25f;                                                    // 航線圖示比原版大四分之一（照網頁：.92 單位，站點 1.25）
 		if (curConn != null)                                                  // 圖示貼回彎曲航線：照在官方直線上的比例，換到彎曲航線上同比例的位置（保留旁邊的偏移）
 		{
 			Vector2[] path = PathOf(curConn); Vector2 s0 = mapRectAt + view.Project(path[0], view.TopH), s1 = mapRectAt + view.Project(path[^1], view.TopH), ab = s1 - s0; float ll = ab.LengthSquared();
-			if (ll > 1f) { float f = MathHelper.Clamp(Vector2.Dot(pos - s0, ab) / ll, 0f, 1f); Vector2 off = pos - (s0 + ab * f); pos = mapRectAt + view.Project(SonarView.PathAt(path, f), view.TopH) + off; }
+			if (ll > 1f)
+			{
+				float f = MathHelper.Clamp(Vector2.Dot(pos - s0, ab) / ll, 0f, 1f); Vector2 off = pos - (s0 + ab * f);
+				int n = Math.Max(1, curConn.IconCount); float zs = Math.Max(0.5f, view.Zoom), dl = Vector2.Distance(path[0], path[^1]) / SonarView.W * view.Zoom;   // 航線兩頭在桌上的距離（網頁單位）
+				if (n > 1) { grow *= MathHelper.Clamp((dl - 1.5f * zs) / (n * 0.92f * zs), 0.6f, 1f); }   // 排不下就連間距一起縮，最多縮到六成
+				f = MathHelper.Clamp(0.5f + (f - 0.5f) * grow, 0f, 1f);                                  // 圖示變大，彼此的間距也跟著拉開
+				pos = mapRectAt + view.Project(SonarView.PathAt(path, f), view.TopH) + off * grow;
+			}
 		}
 		Vector2 real = view.Unproject(pos - mapRectAt, view.TopH); float v = view.EdgeAt(real) * view.BornAt(real); if (v <= 0f) { return; }
 		float k = view.PixelsPerMap(real, view.TopH) * view.PinScale / map.zoom;
-		s.Draw(sb, pos, c * v, rot, scale * k, fx, depth);
+		s.Draw(sb, pos, c * v, rot, scale * k * grow, fx, depth);
 	}
 
 	private static readonly MethodInfo spriteDraw = AccessTools.Method(typeof(Sprite), "Draw", new[] { typeof(ISpriteBatch), typeof(Vector2), typeof(Color), typeof(float), typeof(float), typeof(SpriteEffects), typeof(float?) });
@@ -238,7 +331,14 @@ internal static partial class BaSonarMap
 				genParams ??= AccessTools.Field(typeof(Map), "generationParams");
 				var gp = genParams?.GetValue(map) as MapGenerationParams;
 				Location l = gp != null && s == gp.CurrentLocationIndicator ? shownHere : gp != null && s == gp.SelectedLocationIndicator ? (map.SelectedLocation ?? map.HighlightedLocation) : null;
-				if (l != null) { Vector2 real = D(l); float a = view.EdgeAt(real) * view.BornAt(real); if (a <= 0.01f) { return; } c *= a; }
+				if (l != null)
+				{
+					Vector2 real = D(l); float a = view.EdgeAt(real) * view.BornAt(real); if (a <= 0.01f) { return; } c *= a;
+					float K = view.PinScale, px = (l == shownHere ? 1.5f : 1.25f) * K * SonarView.W * view.PixelsPerMap(real, view.TopH);   // 這個站點圖示在畫面上的大小
+					bool sel = s == gp.SelectedLocationIndicator;
+					scale = Vector2.One * (px * (sel ? 1.7f : 0.8f) / Math.Max(1f, s.size.X));
+					pos = mapRectAt + view.Project(real, view.TopH + 0.1f * SonarView.W * K);
+				}
 			}
 		}
 		catch { }
@@ -251,13 +351,15 @@ internal static partial class BaSonarMap
 
 	private static void AttachMarks(Harmony h)
 	{
-		Type t = typeof(BaSonarMap); HarmonyMethod M(string n) => new HarmonyMethod(AccessTools.Method(t, n));
+		Type t = typeof(BaSonarMap); HarmonyMethod M(string n) => new HarmonyMethod(AccessTools.Method(t, n)); marksHarmony = h;
 		h.Patch(AccessTools.Method(typeof(Map), "Draw"), transpiler: M(nameof(IconTranspiler)));
 		try { h.Patch(AccessTools.Method(typeof(Map), "Draw"), transpiler: M(nameof(IndicatorTranspiler))); } catch (Exception e) { Ba.MainMenu.BaLog.LogError("六角框淡出掛不上（照原版畫）：" + e.Message); }
 		h.Patch(AccessTools.Method(typeof(Map), "DrawConnection"), prefix: M(nameof(ConnPrefix)), transpiler: M(nameof(MarkTranspiler)));
 		MethodInfo local = AccessTools.FirstMethod(typeof(Map), x => x.Name.Contains("DrawConnection") && x.Name.Contains("DrawIcon"));
 		if (local != null) { h.Patch(local, transpiler: M(nameof(MarkTranspiler))); }
 		h.Patch(AccessTools.Method(typeof(Map), "DrawNotificationIcons"), M(nameof(BubblePrefix)));
+		try { h.Patch(AccessTools.Method(typeof(Map), "Draw"), transpiler: M(nameof(RectTranspiler))); } catch (Exception e) { Ba.MainMenu.BaLog.LogError("桌面外的站點掛不上（桌外可能留有圖示）：" + e.Message); }
+		try { h.Patch(AccessTools.Method(typeof(Map), "DrawOffScreenMissionIcon"), M(nameof(OffScreenPrefix))); } catch (Exception e) { Ba.MainMenu.BaLog.LogError("畫面外箭頭掛不上（照原版畫）：" + e.Message); }
 	}
 
 	// ───── 字牌與滑鼠航線（畫在底部介面下面） ─────
@@ -390,12 +492,13 @@ internal static partial class BaSonarMap
 			if (t.Attack || t.Vis < 0.05f) { continue; }
 			Vector2 S = at + view.Project(t.Pos, view.TopH); if (Vector2.Distance(mouse, S) > 26f * ui) { continue; }
 			Location dest = RouteTo(t, at, dashPts); float o = Math.Min(1f, t.Vis / 0.6f);
-			Dashed(sb, dashPts, t.Col, o, ui); o *= dashVis.Count > 0 ? dashVis[dashVis.Count - 1] : 1f;   // 目的地在迷霧裡：波紋也不畫
-			Vector2 D = at + view.Project(RealPos(dest), view.TopH);
+			Dashed(sb, dashPts, t.Col, o, ui); { Vector2 dr = RealPos(dest); o *= FogVisAt(dr) * view.EdgeAt(dr); }   // 目的地的提示只看目的地自己看不看得到（以前是乘上整條航線的能見度：中途穿過迷霧，目的地明明看得到，圈卻淡到不見）
+			Vector2 D = at + view.Project(RealPos(dest), view.TopH); Color rc = Color.Lerp(t.Col, Color.White, 0.35f);   // 提亮一點：陣營色壓在同色系的地形上太不明顯
+			for (int i = 0; i < 32; i++) { float a0 = i * MathHelper.TwoPi / 32f, a1 = (i + 1) * MathHelper.TwoPi / 32f; GUI.DrawLine(sb, D + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * 13f * ui, D + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * 13f * ui, rc * (0.9f * o), 0f, 2f * ui); }   // 一圈固定不動的圈：波紋淡掉的瞬間也看得到目的地在哪
 			for (int n = 0; n < 2; n++)                                       // 目的地：兩道錯開半拍、往外擴散邊擴散邊淡掉的波紋（照網頁）
 			{
-				float ph = (time * 0.7f + n * 0.5f) % 1f, r = (4f + 24f * ph) * ui, f = (1f - ph) * (1f - ph);
-				foreach (var (w, al) in new[] { (4f, 0.12f), (1.6f, 0.9f) }) { for (int i = 0; i < 32; i++) { float a0 = i * MathHelper.TwoPi / 32f, a1 = (i + 1) * MathHelper.TwoPi / 32f; GUI.DrawLine(sb, D + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * r, D + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * r, t.Col * (al * o * f), 0f, w * ui); } }
+				float ph = (time * 0.7f + n * 0.5f) % 1f, r = (13f + 24f * ph) * ui, f = 1f - ph;
+				foreach (var (w, al) in new[] { (5f, 0.18f), (2.2f, 0.95f) }) { for (int i = 0; i < 32; i++) { float a0 = i * MathHelper.TwoPi / 32f, a1 = (i + 1) * MathHelper.TwoPi / 32f; GUI.DrawLine(sb, D + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * r, D + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * r, rc * (al * o * f), 0f, w * ui); } }
 			}
 			break;
 		}
@@ -424,6 +527,19 @@ internal static partial class BaSonarMap
 				}
 			}
 			if (hover) { RouteTo(t, at, dashPts); Dashed(sb, dashPts, col, o, ui); if (!tipSet && Vector2.Distance(mouse, S) < 26f * ui) { m.tooltip = (new Rectangle(mouse.ToPoint(), new Point(30)), RichString.Rich(MissionTip(t.Ms)), false); tipSet = true; } }
+		}
+		// 桌外提示：沿桌緣、指向目標的同色箭頭；桌緣不在畫面裡時貼著畫面邊（照網頁）
+		if (rimHints.Count > 0 && view.BornAt(view.Focus) > 0.99f)
+		{
+			foreach (var (hp, hc, flash) in rimHints)
+			{
+				Vector2 dv = hp - view.Focus; float len = dv.Length(); if (len < 1e-3f) { continue; } dv /= len;
+				Vector2 a0 = at + view.Project(view.Focus + dv * view.Radius * 1.005f, 0f), b0 = at + view.Project(view.Focus + dv * view.Radius * 1.09f, 0f), dir = b0 - a0;
+				if (dir.LengthSquared() < 1e-4f) { continue; } dir.Normalize();
+				float mg = 16f * ui; var pA = new Vector2(MathHelper.Clamp(a0.X, rect.X + mg, rect.Right - mg), MathHelper.Clamp(a0.Y, rect.Y + mg, rect.Bottom - mg));
+				float al = flash ? 0.55f + 0.45f * MathF.Sin(time * 6f) : 0.95f;
+				sb.Draw(tri, pA, null, hc * al, MathF.Atan2(dir.Y, dir.X), new Vector2(16f, 16f), 18f * ui / 32f, SpriteEffects.None, 0f);
+			}
 		}
 	}
 
