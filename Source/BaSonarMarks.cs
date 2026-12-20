@@ -1,0 +1,434 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Reflection.Emit;
+using Barotrauma;
+using HarmonyLib;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+
+namespace Ba.SonarMap;
+
+// 照網頁的站點標記、官方圖示的顏色與大小、移動中的派系潛艇、滑鼠航線。全部只在大地圖畫的那一刻生效，存檔不動。
+internal static partial class BaSonarMap
+{
+	// ───── 站點標記：任務（青綠）、事件（橘，官方紅色驚嘆號＝站點類型剛改變）、遭襲（紅，移動中攻擊潛艇的目的地） ─────
+	private sealed class Mark { internal int Kind; internal string Code; internal Mission Attack; }
+	private static readonly Dictionary<Location, Mark> marks = new Dictionary<Location, Mark>();
+	private static double marksAt = -99; private static Location marksFor;
+	private static readonly Color MissionColor = new Color(63, 216, 192), EventColor = new Color(242, 182, 58), AttackColor = new Color(242, 74, 58);
+	private static readonly Color CurColor = new Color(207, 237, 230), NearColor = new Color(232, 204, 140), SeenColor = new Color(127, 181, 172), UnseenColor = new Color(159, 176, 173);   // 所在、現在能去、去過、沒去過（照原版：沒去過的圖示是白的）
+
+	private static bool IsMoving(Mission m) => m?.Prefab != null && m.Prefab.TimeLimitWorldSteps > 0;
+	private static bool IsAttack(Mission m) => IsMoving(m) && m.Prefab.Type.Value != null && m.Prefab.Type.Value.Contains("attack", StringComparison.OrdinalIgnoreCase);
+
+	// 一秒最多算一次（任務只在回合之間變）
+	private static void UpdateMarks(Map m, Location here)
+	{
+		double now = Timing.TotalTime; if (marksFor == here && now - marksAt < 1.0) { return; }
+		marksAt = now; marksFor = here; marks.Clear(); int nm = 0, ne = 0, na = 0;
+		foreach (LocationConnection c in m.Connections)
+		{
+			foreach (Map.MissionIcon icon in c.MissionIcons)
+			{
+				Mission ms = icon.Mission; if (!IsAttack(ms)) { continue; }
+				Location d = ms.Destination; if (d == null || marks.ContainsKey(d)) { continue; }
+				marks[d] = new Mark { Kind = 4, Code = "A-" + (++na), Attack = ms };
+			}
+		}
+		Location current = m.CurrentLocation;
+		foreach (Location l in m.Locations)
+		{
+			if (marks.ContainsKey(l)) { continue; }
+			if (l.TimeSinceLastTypeChange < 3 && !string.IsNullOrEmpty(l.LastTypeChangeMessage) && m.generationParams.TypeChangeIcon != null) { marks[l] = new Mark { Kind = 3, Code = "E-" + (++ne) }; continue; }
+			if (HasMission(m, l, current, here)) { marks[l] = new Mark { Kind = 2, Code = "M-" + (++nm) }; }
+		}
+	}
+
+	// 跟官方任務泡泡同一個條件
+	private static bool HasMission(Map m, Location l, Location current, Location here)
+	{
+		if (current == null || l == current || m.generationParams.MissionIcon == null) { return false; }
+		if (current == here) { foreach (Mission ms in current.AvailableMissions) { if (ms.Prefab.ShowInMenus && ms.Locations.Contains(l)) { return true; } } }
+		foreach (Mission ms in l.AvailableMissions) { if (ms.Prefab.ShowInMenus && ms.Locations[0] == ms.Locations[1]) { return true; } }
+		return false;
+	}
+
+	// 滑鼠移到字牌上時顯示的官方說明（照官方泡泡和任務圖示的寫法）
+	private static RichString MarkTip(Map m, Location l, Mark mk)
+	{
+		if (mk.Kind == 3) { return RichString.Rich(l.LastTypeChangeMessage); }
+		if (mk.Kind == 4 && mk.Attack != null) { return RichString.Rich(MissionTip(mk.Attack)); }
+		Location current = m.CurrentLocation; var names = new List<string>();
+		if (current != null) { foreach (Mission ms in current.AvailableMissions) { if (ms.Prefab.ShowInMenus && ms.Locations.Contains(l)) { names.Add("- " + ms.NameWithContentPackage.NestedStr.Value.Replace("\n", " ")); } } }
+		foreach (Mission ms in l.AvailableMissions) { if (ms.Prefab.ShowInMenus && ms.Locations[0] == ms.Locations[1]) { string n = "- " + ms.NameWithContentPackage.NestedStr.Value.Replace("\n", " "); if (!names.Contains(n)) { names.Add(n); } } }
+		return RichString.Rich($"‖color:{GUIStyle.TextColorBright.Value.ToStringHex()}‖{TextManager.Get("mission").Value}‖color:end‖\n" + string.Join('\n', names));
+	}
+
+	private static string MissionTip(Mission ms)
+	{
+		string s = ms.Name.Value; Location d = ms.Destination;
+		if (d != null) { s += "\n" + TextManager.GetWithVariable("missiontooltip.destination", "[location]", d.DisplayName).Value; }
+		if (ms.Prefab.ShowArrivalTime && ms.GetWorldStepsUntilDestinationReached() is int steps)
+		{
+			steps = Math.Max(steps - CampaignMode.GetElapsedWholeWorldStepsInCurrentRound(), 0);
+			s += "\n" + (steps > 0 ? TextManager.GetWithVariable("missionmapicon.arrivingin", "[time]", TextManager.GetWithVariable(steps == 1 ? "timeonmission.valuesingular" : "timeonmission.valueplural", "[worldsteps]", steps.ToString())).Value : TextManager.Get("missionmapicon.arrivingin0").Value);
+		}
+		return s;
+	}
+
+	// ───── 畫面上的字牌、移動潛艇（RenderView 時收集，DrawHud 時畫） ─────
+	private struct LabelItem { internal Location L; internal Mark M; internal Vector2 Pos; internal float V, Units; }
+	private struct TravelItem { internal Mission Ms; internal Location From, To; internal Vector2 Pos; internal float U, Vis; internal Color Col; internal bool Attack; internal string Code; }
+	private static readonly List<LabelItem> labels = new List<LabelItem>();
+	private static readonly List<TravelItem> travels = new List<TravelItem>();
+	private static readonly HashSet<Sprite> movingIcons = new HashSet<Sprite>();   // 移動中潛艇的官方圖示（不畫，由全息模型取代）
+	private static readonly Dictionary<LocationConnection, Vector2[]> paths = new Dictionary<LocationConnection, Vector2[]>();
+
+	private static Vector2[] PathOf(LocationConnection c)
+	{
+		if (!paths.TryGetValue(c, out Vector2[] p))
+		{
+			Vector2 a = Van(c.Locations[0]), b = Van(c.Locations[1]); p = new Vector2[48];        // 照網頁：官方直線上取 48 點，每點照排法搬過去，航線跟著蛇行帶彎
+			for (int j = 0; j < 48; j++) { Vector2 v = Vector2.Lerp(a, b, j / 47f); p[j] = layout != null ? layout.ToTable(v) : v; }
+			paths[c] = p;
+		}
+		return p;
+	}
+	// 從 a 往 b 走 t（0～1）的位置；航線是彎的也照著走
+	private static Vector2 Along(Location a, Location b, float t)
+	{
+		foreach (LocationConnection c in a.Connections)
+		{
+			if ((c.Locations[0] == a ? c.Locations[1] : c.Locations[0]) != b) { continue; }
+			return SonarView.PathAt(PathOf(c), c.Locations[0] == a ? t : 1f - t);
+		}
+		return Vector2.Lerp(D(a), D(b), t);
+	}
+
+	private static bool RouteShown(Map m, LocationConnection c) => Vis(c.Locations[0]) && Vis(c.Locations[1]);
+
+	private static void Collect(Map m, CampaignMode campaign, Location here, Location selected)
+	{
+		UpdateMarks(m, here);
+		// 航線
+		view.Routes2.Clear();
+		foreach (LocationConnection c in m.Connections)
+		{
+			Location a = c.Locations[0], b = c.Locations[1];
+			if (!RouteShown(m, c)) { continue; }                                // 兩端的站點都看得到才畫（照網頁）
+			bool on = a == here || b == here;
+			view.Routes2.Add(new SonarView.Route { Path = PathOf(c), On = on, Passed = c.Passed, Flow = a == here ? 1 : b == here ? -1 : 0, Length = c.Length });
+		}
+		// 移動中的派系潛艇：只畫全息模型（官方的潛艇圖示不畫，不再重疊）
+		view.Travelers.Clear(); travels.Clear(); movingIcons.Clear();
+		foreach (LocationConnection c in m.Connections)
+		{
+			if (!RouteShown(m, c)) { continue; }
+			foreach (Map.MissionIcon icon in c.MissionIcons)
+			{
+				Mission ms = icon.Mission; if (!IsMoving(ms) || ms.Locations == null || ms.Locations.Length < 2) { continue; }
+				Location from = ms.Locations[0], to = ms.Locations[1]; if (from == null || to == null || from == to) { continue; }
+				float u = MathHelper.Lerp(0.15f, 0.85f, icon.PositionBetweenLocations);
+				Vector2 p = Along(from, to, u), q = Along(from, to, Math.Min(1f, u + 0.02f));
+				float vis = view.EdgeAt(p) * Math.Min(view.BornAt(D(from)), view.BornAt(D(to))); if (vis <= 0.01f) { continue; }
+				if (ms.Prefab.MapIcon != null) { movingIcons.Add(ms.Prefab.MapIcon); }
+				Color col = ms.Prefab.MapIconColor;
+				if (col == Color.White && ms is SubmarineEncounterMission se && !se.Faction.IsEmpty && campaign.GetFaction(se.Faction) is Faction f) { col = f.Prefab.IconColor; }
+				bool atk = IsAttack(ms); if (atk) { col = new Color(245, 105, 105); }
+				string code = atk && ms.Destination != null && marks.TryGetValue(ms.Destination, out Mark mk) ? mk.Code : null;
+				view.Travelers.Add(new SonarView.Traveler { Pos = p, Heading = q - p, Color = col, Attack = atk, Vis = vis });
+				travels.Add(new TravelItem { Ms = ms, From = from, To = to, Pos = p, U = u, Vis = vis, Col = col, Attack = atk, Code = code });
+			}
+		}
+	}
+
+	// ───── 原版圖示：照網頁染色、照透視縮放、桌緣外淡出、開機時從上方落下 ─────
+	private static int iconCursor; private static Location iconLast; private static float iconLastPx, iconLastA; private static Vector2 iconLastPos;
+	private static readonly List<Vector2> savedScreen = new List<Vector2>();
+	private static Vector2 mapRectAt;
+
+	// 站點圖示與派系標誌（Map.Draw 裡的 Sprite.Draw 換成這個）
+	private static bool markErrLogged;
+	internal static void IconDraw(Sprite s, ISpriteBatch sb, Vector2 pos, Color c, float rot, float scale, SpriteEffects fx, float? depth)
+	{
+		try { IconDrawCore(s, sb, pos, c, rot, scale, fx, depth); }
+		catch (Exception e) { if (!markErrLogged) { markErrLogged = true; Ba.MainMenu.BaLog.LogError("大地圖圖示出錯（照原版畫這個圖示）：" + e); } s.Draw(sb, pos, c, rot, scale, fx, depth); }   // 出錯不讓遊戲當機：只記一次，這個圖示照原版畫
+	}
+	private static void IconDrawCore(Sprite s, ISpriteBatch sb, Vector2 pos, Color c, float rot, float scale, SpriteEffects fx, float? depth)
+	{
+		if (!drawing || view == null || map == null) { s.Draw(sb, pos, c, rot, scale, fx, depth); return; }
+		for (int k = iconCursor; k < savedLocations.Count; k++)
+		{
+			Location l = savedLocations[k].Item1;
+			if (l.Type == null || (l.Type.Sprite != s && l.Type.RadiationSprite != s) || Vector2.DistanceSquared(savedScreen[k], pos) > 4f) { continue; }
+			iconCursor = k + 1; Vector2 real = D(l);
+			if (!Vis(l)) { iconLast = null; return; }                          // 迷霧還沒開到這個站點：先不畫
+			float bn = view.BornAt(real), a = view.EdgeAt(real); iconLast = null;
+			if (a * bn <= 0f) { return; }
+			bool cur = l == shownHere, on = neighbours.Contains(l) && !cur;
+			float e2 = 1f - (1f - bn) * (1f - bn), zz = 0.35f + 0.65f * e2 + 0.12f * MathF.Sin(MathHelper.Pi * bn), K = view.PinScale;
+			bool hot = on || cur, been = l.Visited;
+			float pop = FogPopScale(l), pa = FogPopAlpha(l);                        // 剛被聲納掃到：由大縮到正常大小、淡入
+			float units = (cur ? 1.5f : 1.25f) * (1f + pop) * zz * K * (l == map.HighlightedLocation ? 1.2f : 1f),   /* 所在站 1.5，其他一律 1.25（不再因為現在去不了就縮小） */ h = view.TopH + (0.1f + 0.9f * (1f - e2)) * SonarView.W * K;
+			Vector2 p = mapRectAt + view.Project(real, h); float px = units * SonarView.W * view.PixelsPerMap(real, view.TopH);
+			Color tint = cur ? new Color(159, 240, 212) : been ? new Color(128, 206, 175) : on ? Color.White : new Color(220, 230, 227);
+			float alpha = a * (hot ? 1f : been ? 0.8f : 0.45f) * bn * pa;
+			s.Draw(sb, p, tint * alpha, rot, px / Math.Max(1f, Math.Max(s.size.X, s.size.Y)), fx, depth);
+			iconLast = l; iconLastPx = px; iconLastPos = p; iconLastA = a * (hot ? 1f : been ? 0.7f : 0.4f) * bn * pa;
+			return;
+		}
+		if (iconLast?.Faction?.Prefab is FactionPrefab fp && s == (fp.IconSmall ?? fp.Icon))      // 派系標誌：圖示左下（網頁 em）
+		{
+			float em = iconLastPx * 0.72f / 1.25f;
+			s.Draw(sb, iconLastPos + new Vector2(-0.62f, 0.55f) * em, c * iconLastA, rot, em / Math.Max(1f, Math.Max(s.size.X, s.size.Y)), fx, depth);
+			iconLast = null; return;
+		}
+		s.Draw(sb, pos, c, rot, scale, fx, depth);
+	}
+
+	// 航線上的官方圖示（信標站、獵場、封鎖、耐壓、任務潛艇）：照透視縮放、桌緣外淡出
+	internal static void MarkDraw(Sprite s, ISpriteBatch sb, Vector2 pos, Color c, float rot, float scale, SpriteEffects fx, float? depth)
+	{
+		try { MarkDrawCore(s, sb, pos, c, rot, scale, fx, depth); }
+		catch (Exception e) { if (!markErrLogged) { markErrLogged = true; Ba.MainMenu.BaLog.LogError("大地圖圖示出錯（照原版畫這個圖示）：" + e); } s.Draw(sb, pos, c, rot, scale, fx, depth); }   // 出錯不讓遊戲當機：只記一次，這個圖示照原版畫
+	}
+	private static void MarkDrawCore(Sprite s, ISpriteBatch sb, Vector2 pos, Color c, float rot, float scale, SpriteEffects fx, float? depth)
+	{
+		if (!drawing || view == null || map == null || map.zoom <= 0f) { s.Draw(sb, pos, c, rot, scale, fx, depth); return; }
+		if (movingIcons.Contains(s)) { return; }   // 移動中的派系潛艇只畫全息模型
+		if (curConn != null && !RouteShown(map, curConn)) { return; }   // 沒畫出來的航線，上面的圖示也不畫
+		if (curConn != null)                                                  // 圖示貼回彎曲航線：照在官方直線上的比例，換到彎曲航線上同比例的位置（保留旁邊的偏移）
+		{
+			Vector2[] path = PathOf(curConn); Vector2 s0 = mapRectAt + view.Project(path[0], view.TopH), s1 = mapRectAt + view.Project(path[^1], view.TopH), ab = s1 - s0; float ll = ab.LengthSquared();
+			if (ll > 1f) { float f = MathHelper.Clamp(Vector2.Dot(pos - s0, ab) / ll, 0f, 1f); Vector2 off = pos - (s0 + ab * f); pos = mapRectAt + view.Project(SonarView.PathAt(path, f), view.TopH) + off; }
+		}
+		Vector2 real = view.Unproject(pos - mapRectAt, view.TopH); float v = view.EdgeAt(real) * view.BornAt(real); if (v <= 0f) { return; }
+		float k = view.PixelsPerMap(real, view.TopH) * view.PinScale / map.zoom;
+		s.Draw(sb, pos, c * v, rot, scale * k, fx, depth);
+	}
+
+	private static readonly MethodInfo spriteDraw = AccessTools.Method(typeof(Sprite), "Draw", new[] { typeof(ISpriteBatch), typeof(Vector2), typeof(Color), typeof(float), typeof(float), typeof(SpriteEffects), typeof(float?) });
+	private static IEnumerable<CodeInstruction> Redirect(IEnumerable<CodeInstruction> ins, string to)
+	{
+		MethodInfo t = AccessTools.Method(typeof(BaSonarMap), to); int n = 0;
+		foreach (CodeInstruction c in ins)
+		{
+			if ((c.opcode == OpCodes.Callvirt || c.opcode == OpCodes.Call) && c.operand is MethodInfo mi && mi == spriteDraw) { c.opcode = OpCodes.Call; c.operand = t; n++; }
+			yield return c;
+		}
+		if (n == 0) { throw new InvalidOperationException("官方大地圖圖示的寫法變了"); }
+	}
+	private static IEnumerable<CodeInstruction> IconTranspiler(IEnumerable<CodeInstruction> ins) => Redirect(ins, nameof(IconDraw));
+	// 目前位置／選取的六角框（原版用 Vector2 縮放那個 Draw）：跟著站點圖示一起在桌緣外淡出，不會圖示消失框還在
+	private static readonly MethodInfo spriteDrawV = AccessTools.Method(typeof(Sprite), "Draw", new[] { typeof(ISpriteBatch), typeof(Vector2), typeof(Color), typeof(Vector2), typeof(float), typeof(Vector2), typeof(SpriteEffects), typeof(float?) });
+	private static IEnumerable<CodeInstruction> IndicatorTranspiler(IEnumerable<CodeInstruction> ins)
+	{
+		MethodInfo t = AccessTools.Method(typeof(BaSonarMap), nameof(IndicatorDraw));
+		foreach (CodeInstruction c in ins) { if (spriteDrawV != null && (c.opcode == OpCodes.Callvirt || c.opcode == OpCodes.Call) && c.operand is MethodInfo mi && mi == spriteDrawV) { c.opcode = OpCodes.Call; c.operand = t; } yield return c; }
+	}
+	private static FieldInfo genParams;
+	internal static void IndicatorDraw(Sprite s, ISpriteBatch sb, Vector2 pos, Color c, Vector2 origin, float rot, Vector2 scale, SpriteEffects fx, float? depth)
+	{
+		try
+		{
+			if (drawing && view != null && map != null)
+			{
+				genParams ??= AccessTools.Field(typeof(Map), "generationParams");
+				var gp = genParams?.GetValue(map) as MapGenerationParams;
+				Location l = gp != null && s == gp.CurrentLocationIndicator ? shownHere : gp != null && s == gp.SelectedLocationIndicator ? (map.SelectedLocation ?? map.HighlightedLocation) : null;
+				if (l != null) { Vector2 real = D(l); float a = view.EdgeAt(real) * view.BornAt(real); if (a <= 0.01f) { return; } c *= a; }
+			}
+		}
+		catch { }
+		s.Draw(sb, pos, c, origin, rot, scale, fx, depth);
+	}
+	private static IEnumerable<CodeInstruction> MarkTranspiler(IEnumerable<CodeInstruction> ins) => Redirect(ins, nameof(MarkDraw));
+	private static bool BubblePrefix() => !drawing;
+	private static LocationConnection curConn;
+	private static void ConnPrefix(LocationConnection connection) { curConn = drawing ? connection : null; }   // 正在畫哪一條航線（圖示貼回彎曲航線用）                                     // 官方的任務／事件泡泡改由字牌表示
+
+	private static void AttachMarks(Harmony h)
+	{
+		Type t = typeof(BaSonarMap); HarmonyMethod M(string n) => new HarmonyMethod(AccessTools.Method(t, n));
+		h.Patch(AccessTools.Method(typeof(Map), "Draw"), transpiler: M(nameof(IconTranspiler)));
+		try { h.Patch(AccessTools.Method(typeof(Map), "Draw"), transpiler: M(nameof(IndicatorTranspiler))); } catch (Exception e) { Ba.MainMenu.BaLog.LogError("六角框淡出掛不上（照原版畫）：" + e.Message); }
+		h.Patch(AccessTools.Method(typeof(Map), "DrawConnection"), prefix: M(nameof(ConnPrefix)), transpiler: M(nameof(MarkTranspiler)));
+		MethodInfo local = AccessTools.FirstMethod(typeof(Map), x => x.Name.Contains("DrawConnection") && x.Name.Contains("DrawIcon"));
+		if (local != null) { h.Patch(local, transpiler: M(nameof(MarkTranspiler))); }
+		h.Patch(AccessTools.Method(typeof(Map), "DrawNotificationIcons"), M(nameof(BubblePrefix)));
+	}
+
+	// ───── 字牌與滑鼠航線（畫在底部介面下面） ─────
+	private static Texture2D plate, tri; private static GUIFont labelFont;
+	private static readonly Dictionary<string, (string text, float width)> labelText = new Dictionary<string, (string, float)>();
+	private static string labelLang;
+
+	private static void EnsureLabelTextures(GraphicsDevice d)
+	{
+		if (plate != null && !plate.IsDisposed) { return; }
+		var a = new Color[32 * 32];                                          // 邊緣柔化的暗底（網頁 blur 10px）
+		for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++)
+		{
+			float dx = Math.Max(0f, Math.Abs(x + 0.5f - 16f) - 6f) / 10f, dy = Math.Max(0f, Math.Abs(y + 0.5f - 16f) - 6f) / 10f, r = MathF.Sqrt(dx * dx + dy * dy), k = MathHelper.Clamp(1f - r, 0f, 1f); k = k * k * (3f - 2f * k);
+			a[y * 32 + x] = Color.White * k;
+		}
+		plate = new Texture2D(d, 32, 32); plate.SetData(a);
+		var b = new Color[32 * 32];                                          // 往右的小三角形
+		for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++)
+		{
+			float px = x + 0.5f, py = y + 0.5f, edge = Math.Min(px - 2f, Math.Min((30f - px) * 16f / 28f - Math.Abs(py - 16f), 30f));
+			b[y * 32 + x] = Color.White * MathHelper.Clamp(edge + 0.5f, 0f, 1f);
+		}
+		tri = new Texture2D(d, 32, 32); tri.SetData(b);
+	}
+
+	private static (string text, float width) LabelText(Mark mk)
+	{
+		string lang = GameSettings.CurrentConfig.Language.Value.ToString().ToLowerInvariant();
+		if (lang != labelLang) { labelLang = lang; labelText.Clear(); }
+		if (labelText.TryGetValue(mk.Code, out var r)) { return r; }
+		bool tc = lang.Contains("traditional"), sc = lang.Contains("simplified"), ru = lang.Contains("russian");   // 俄文用語照遊戲官方俄文版（任務＝Миссия）
+		string w = mk.Kind == 2 ? (tc ? "任務" : sc ? "任务" : ru ? "Миссия" : "Mission") : mk.Kind == 3 ? (tc || sc ? "事件" : ru ? "Событие" : "Event") : (tc ? "遭襲" : sc ? "遇袭" : ru ? "Нападение" : "Attacked");
+		string t = w + " [" + mk.Code + "]"; labelFont ??= GUIStyle.SubHeadingFont;
+		r = (t, labelFont.MeasureString(t).X / Math.Max(1f, labelFont.Size)); labelText[mk.Code] = r; return r;
+	}
+
+	private static void Plate(SpriteBatch sb, float x, float y, float w, float h, float soft, Color c)
+	{
+		int s = (int)Math.Max(2f, soft * 2f);
+		sb.Draw(plate, new Rectangle((int)x, (int)y, s, (int)h), new Rectangle(0, 0, 16, 32), c);
+		sb.Draw(plate, new Rectangle((int)x + s, (int)y, Math.Max(1, (int)(w - 2 * s)), (int)h), new Rectangle(15, 0, 2, 32), c);
+		sb.Draw(plate, new Rectangle((int)(x + w) - s, (int)y, s, (int)h), new Rectangle(16, 0, 16, 32), c);
+	}
+
+	private static void Branch(SpriteBatch sb, Vector2 a, Vector2 b, Vector2 c, float r, Color col, float o)
+	{
+		Vector2 d = b - a; float l = d.Length(); Vector2 a2 = l > 1e-3f ? a + d / l * r : a;
+		foreach (var (k, al) in new[] { (4f, 0.10f), (2.2f, 0.16f), (1f, 0.9f) })
+		{
+			Color cc = col * (al * o); float w = k * 1.1f;
+			GUI.DrawLine(sb, a2, b, cc, 0f, w); GUI.DrawLine(sb, b, c, cc, 0f, w);
+			for (int i = 0; i < 14 && r > 0f; i++) { float t0 = i * MathHelper.TwoPi / 14f, t1 = (i + 1) * MathHelper.TwoPi / 14f; GUI.DrawLine(sb, a + new Vector2(MathF.Cos(t0), MathF.Sin(t0)) * r, a + new Vector2(MathF.Cos(t1), MathF.Sin(t1)) * r, cc, 0f, w); }
+		}
+	}
+
+	// 一張字牌：照網頁 512x128 的排法，k＝每個畫布像素是幾個畫面像素；B＝枝條轉角（底牌左下的底線起點）
+	private static void LabelCard(SpriteBatch sb, Vector2 B, float k, string text, float textUnits, Color col, float o)
+	{
+		float pw = Math.Min(504f, textUnits * 54f + 66f); Vector2 O = B - new Vector2(4f, 106f) * k;
+		Plate(sb, O.X + 4f * k, O.Y + 22f * k, (pw - 0f) * k, 86f * k, 10f * k, new Color(2, 12, 16) * (0.85f * o));
+		float cy = O.Y + 66f * k; sb.Draw(tri, new Rectangle((int)(O.X + 20f * k), (int)(cy - 13f * k), (int)Math.Max(2f, 22f * k), (int)Math.Max(2f, 26f * k)), col * o);
+		float sc = 54f * k / Math.Max(1f, labelFont.Size); Vector2 sz = labelFont.MeasureString(text) * sc;
+		labelFont.DrawString(sb, text, new Vector2(O.X + 54f * k, cy - sz.Y * 0.5f), col * o, 0f, Vector2.Zero, sc, SpriteEffects.None, 0f);
+	}
+
+	private static readonly List<Vector2> dashPts = new List<Vector2>();
+	private static readonly List<float> dashVis = new List<float>();     // 每一點畫不畫（0～1）：一進迷霧或出圓桌，後面整條不畫
+	private static void DashAdd(List<Vector2> pts, Vector2 rectAt, Vector2 table, float h) { pts.Add(rectAt + view.Project(table, h)); float v = FogVisAt(table) * view.EdgeAt(table); dashVis.Add(dashVis.Count > 0 ? Math.Min(v, dashVis[dashVis.Count - 1]) : 1f); }
+	// 流動的虛線（網頁 setLineDash 7,6、每秒往前 24 像素），三層：外光、柔光、芯
+	private static void Dashed(SpriteBatch sb, List<Vector2> pts, Color col, float o, float ui)
+	{
+		float dash = 7f * ui, gap = 6f * ui, period = dash + gap, off = (float)(Timing.TotalTime * 24.0 * ui % period);
+		foreach (var (k, al) in new[] { (5f, 0.10f), (2.4f, 0.18f), (1.3f, 0.9f) })
+		{
+			Color c = col * (al * o); float run = off - period;              // 虛線從潛艇往目的地流動
+			for (int i = 0; i + 1 < pts.Count; i++)
+			{
+				Vector2 a = pts[i], b = pts[i + 1]; float l = Vector2.Distance(a, b); if (l < 1e-3f) { continue; }
+				float s = run; Vector2 d = (b - a) / l; float sv = dashVis.Count == pts.Count ? Math.Min(dashVis[i], dashVis[i + 1]) : 1f; Color cs = c * sv;
+				while (s < l) { float s0 = Math.Max(0f, s), s1 = Math.Min(l, s + dash); if (s1 > s0 && sv > 0.02f) { GUI.DrawLine(sb, a + d * s0, a + d * s1, cs, 0f, k * ui); } s += period; }
+				run = s - l - period; run = run - MathF.Floor(run / period) * period - period;
+			}
+		}
+	}
+
+	// 剩下的航線：潛艇現在位置 → 這一段的終點 → 原版多段任務剩下的每一站（PathToDestination）
+	private static Location RouteTo(TravelItem t, Vector2 rectAt, List<Vector2> pts)
+	{
+		float h = view.TopH; pts.Clear(); dashVis.Clear(); pts.Add(rectAt + view.Project(t.Pos, h)); dashVis.Add(1f);
+		for (int j = 1; j <= 12; j++) { DashAdd(pts, rectAt, Along(t.From, t.To, t.U + (1f - t.U) * j / 12f), h); }
+		Location last = t.To; var path = t.Ms.PathToDestination;
+		if (!path.IsDefault && path.Length >= 2)
+		{
+			int idx = path.IndexOf(t.To);
+			for (int k = Math.Max(0, idx); idx >= 0 && k + 1 < path.Length; k++)
+			{
+				for (int j = 1; j <= 12; j++) { DashAdd(pts, rectAt, Along(path[k], path[k + 1], j / 12f), h); }
+				last = path[k + 1];
+			}
+		}
+		return last;
+	}
+
+	private static void DrawMarks(SpriteBatch sb, Map m, Rectangle rect, float ui)
+	{
+		if (view == null) { return; }
+		EnsureLabelTextures(sb.GraphicsDevice); labelFont ??= GUIStyle.SubHeadingFont; if (labelFont == null) { return; }
+		Vector2 at = rect.Location.ToVector2(), mouse = PlayerInput.MousePosition; float PU = view.TablePixels / 10f, k = 2.42f * PU / 512f, dg = 0.42f * PU, time = (float)Timing.TotalTime;
+		bool tipSet = false; Location hoverAttackTarget = null; Vector2 tgB = Vector2.Zero, tgC = Vector2.Zero;
+		// 站點字牌
+		foreach (LabelItem it in labels)
+		{
+			if (it.V <= 0.01f) { continue; }
+			Color col = it.M.Kind == 2 ? MissionColor : it.M.Kind == 3 ? EventColor : AttackColor;
+			float ppm = view.PixelsPerMap(it.Pos, view.TopH), K = view.PinScale;
+			Vector2 icon = at + view.Project(it.Pos, view.TopH + 0.1f * SonarView.W * K);
+			float hx = (it.Units * 0.36f + 0.04f * K) * SonarView.W * ppm;
+			Vector2 A = icon + new Vector2(hx, -hx), B = A + new Vector2(dg, -dg);
+			var (text, units) = LabelText(it.M); float pw = Math.Min(504f, units * 54f + 66f); Vector2 C = B + new Vector2(pw * k, 0f);
+			LabelCard(sb, B, k, text, units, col, it.V);
+			Branch(sb, A, B, C, 3.2f * ui, col, it.V);
+			if (it.M.Kind == 4) { hoverAttackTarget = it.L; tgB = B; tgC = C; }
+			var box = new Rectangle((int)B.X, (int)(B.Y - 106f * k + 22f * k), (int)(pw * k), (int)(86f * k));
+			if (!tipSet && box.Contains(mouse)) { m.tooltip = (new Rectangle(mouse.ToPoint(), new Point(30)), MarkTip(m, it.L, it.M), false); tipSet = true; }
+		}
+		// 其他移動中的派系潛艇：滑鼠移上去用派系色畫剩下的航線＋目的地圈
+		foreach (TravelItem t in travels)
+		{
+			if (t.Attack || t.Vis < 0.05f) { continue; }
+			Vector2 S = at + view.Project(t.Pos, view.TopH); if (Vector2.Distance(mouse, S) > 26f * ui) { continue; }
+			Location dest = RouteTo(t, at, dashPts); float o = Math.Min(1f, t.Vis / 0.6f);
+			Dashed(sb, dashPts, t.Col, o, ui); o *= dashVis.Count > 0 ? dashVis[dashVis.Count - 1] : 1f;   // 目的地在迷霧裡：波紋也不畫
+			Vector2 D = at + view.Project(RealPos(dest), view.TopH);
+			for (int n = 0; n < 2; n++)                                       // 目的地：兩道錯開半拍、往外擴散邊擴散邊淡掉的波紋（照網頁）
+			{
+				float ph = (time * 0.7f + n * 0.5f) % 1f, r = (4f + 24f * ph) * ui, f = (1f - ph) * (1f - ph);
+				foreach (var (w, al) in new[] { (4f, 0.12f), (1.6f, 0.9f) }) { for (int i = 0; i < 32; i++) { float a0 = i * MathHelper.TwoPi / 32f, a1 = (i + 1) * MathHelper.TwoPi / 32f; GUI.DrawLine(sb, D + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * r, D + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * r, t.Col * (al * o * f), 0f, w * ui); } }
+			}
+			break;
+		}
+		// 遭襲：攻擊潛艇掛同一個代號；滑鼠移到潛艇、代號、目的地的圖示／圈／字牌時，沿剩下的航線亮出紅色虛線
+		foreach (TravelItem t in travels)
+		{
+			if (!t.Attack || t.Code == null || t.Vis < 0.05f) { continue; }
+			Vector2 S = at + view.Project(t.Pos, view.TopH); Color col = new Color(245, 105, 105); float o = Math.Min(1f, t.Vis / 0.55f);
+			string txt = "[" + t.Code + "]"; float fs = 13.2f * ui, sc = fs / Math.Max(1f, labelFont.Size); Vector2 tsz = labelFont.MeasureString(txt) * sc;
+			float ph = 19.8f * ui, pw = tsz.X + 21.7f * ui; Vector2 A = S + new Vector2(7f, -7f) * ui, B = S + new Vector2(20f, -20f) * ui; float px = B.X, py = B.Y - ph;
+			Plate(sb, px - 3f * ui, py - 1f * ui, pw + 2f * ui, ph + 2f * ui, 4f * ui, new Color(2, 12, 16) * (0.85f * o));
+			float th = 6.6f * ui, tx = px + th * 0.85f + 4f * ui, cy = py + ph * 0.5f;
+			sb.Draw(tri, new Rectangle((int)(tx - th * 0.85f), (int)(cy - th * 0.5f), (int)Math.Max(2f, th * 0.85f), (int)Math.Max(2f, th)), col * o);
+			labelFont.DrawString(sb, txt, new Vector2(px + 15.1f * ui, cy - tsz.Y * 0.5f), col * o, 0f, Vector2.Zero, sc, SpriteEffects.None, 0f);
+			Branch(sb, A + (B - A) * 0.25f, B, B + new Vector2(pw, 0f), 0f, col, o);
+			for (int i = 0; i < 14; i++) { float a0 = i * MathHelper.TwoPi / 14f, a1 = (i + 1) * MathHelper.TwoPi / 14f; GUI.DrawLine(sb, A + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * 2.6f * ui, A + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * 2.6f * ui, col * (0.9f * o), 0f, 1.1f); }
+			Location tg = t.Ms.Destination; Vector2 ti = tg != null ? at + view.Project(RealPos(tg), view.TopH) : new Vector2(-1e4f), tr = tg != null ? at + view.Project(RealPos(tg), 0f) : new Vector2(-1e4f);
+			bool hover = Vector2.Distance(mouse, S) < 26f * ui || (mouse.X > px - 4f && mouse.X < px + pw + 4f && mouse.Y > py - 4f && mouse.Y < py + ph + 4f) || Vector2.Distance(mouse, ti) < 30f * ui || Vector2.Distance(mouse, tr) < 30f * ui
+				|| (tg == hoverAttackTarget && SegDist(mouse, tgB, tgC) < 16f * ui);
+			if (hover && tg != null)
+			{
+				for (int n = 0; n < 2; n++)
+				{
+					float pq = (time * 0.7f + n * 0.5f) % 1f, rr = (4f + 24f * pq) * ui, f = (1f - pq) * (1f - pq);
+					foreach (var (w, al) in new[] { (4f, 0.12f), (1.6f, 0.9f) }) { for (int i = 0; i < 32; i++) { float a0 = i * MathHelper.TwoPi / 32f, a1 = (i + 1) * MathHelper.TwoPi / 32f; GUI.DrawLine(sb, ti + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * rr, ti + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * rr, col * (al * o * f), 0f, w * ui); } }
+				}
+			}
+			if (hover) { RouteTo(t, at, dashPts); Dashed(sb, dashPts, col, o, ui); if (!tipSet && Vector2.Distance(mouse, S) < 26f * ui) { m.tooltip = (new Rectangle(mouse.ToPoint(), new Point(30)), RichString.Rich(MissionTip(t.Ms)), false); tipSet = true; } }
+		}
+	}
+
+	private static float SegDist(Vector2 p, Vector2 a, Vector2 b) { Vector2 d = b - a; float l = d.LengthSquared(); float t = l < 1e-6f ? 0f : MathHelper.Clamp(Vector2.Dot(p - a, d) / l, 0f, 1f); return Vector2.Distance(p, a + d * t); }
+
+	// 畫的時候站點座標換過了，要用真的位置
+	private static Vector2 RealPos(Location l) => D(l);                    // 桌面位置（圓桌排法）
+}
