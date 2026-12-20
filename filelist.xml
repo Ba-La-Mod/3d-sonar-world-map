@@ -1,4 +1,4 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<contentpackage name="3D Sonar World Map 立體聲納世界地圖" altnames="立體聲納世界地圖" modversion="0.2.1" corepackage="False" steamworkshopid="3857813694" gameversion="1.15.40.0" AccentColor="{R:255 G:255 B:255 A:255}">
+<contentpackage name="3D Sonar World Map 立體聲納世界地圖" altnames="立體聲納世界地圖" modversion="0.3.0" corepackage="False" steamworkshopid="3857813694" gameversion="1.15.40.0" AccentColor="{R:255 G:255 B:255 A:255}">
   <PluginInfo file="%ModDir%/PluginInfo.xml" />
 </contentpackage>
