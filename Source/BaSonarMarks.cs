@@ -132,6 +132,7 @@ internal static partial class BaSonarMap
 		{
 			foreach (LocationConnection c in m.Connections)
 			{
+				if (!RouteShown(m, c)) { continue; }                                // 迷霧外（航線兩端有一端還沒探到）的潛艇不提示：玩家不知道那邊存在（照網頁）
 				foreach (Map.MissionIcon icon in c.MissionIcons)
 				{
 					Mission ms = icon.Mission; if (!HitsPlayer(ms) || ms.Locations == null || ms.Locations.Length < 2) { continue; }
@@ -299,7 +300,8 @@ internal static partial class BaSonarMap
 		}
 		Vector2 real = view.Unproject(pos - mapRectAt, view.TopH); float v = view.EdgeAt(real) * view.BornAt(real); if (v <= 0f) { return; }
 		float k = view.PixelsPerMap(real, view.TopH) * view.PinScale / map.zoom;
-		s.Draw(sb, pos, c * v, rot, scale * k * grow, fx, depth);
+		float far = MathHelper.Clamp(view.Zoom / 0.5f, 0.9f, 1f);              // 看整張戰役（比滾輪最遠的 0.5 還遠）時，航線上的圖示再縮小，最多到九成；正常縮放不變（照網頁 far，使用者定案）
+		s.Draw(sb, pos, c * v, rot, scale * k * grow * far, fx, depth);
 	}
 
 	private static readonly MethodInfo spriteDraw = AccessTools.Method(typeof(Sprite), "Draw", new[] { typeof(ISpriteBatch), typeof(Vector2), typeof(Color), typeof(float), typeof(float), typeof(SpriteEffects), typeof(float?) });

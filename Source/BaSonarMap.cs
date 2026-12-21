@@ -60,6 +60,7 @@ internal static partial class BaSonarMap
 			foreach (ContentPackage p in ContentPackageManager.EnabledPackages.All) { if (path.StartsWith(p.Dir)) { BaReporter.Find(p, Path.GetDirectoryName(path)); } }
 			SelfCheck("Ba.SonarMap");
 			Attach();
+			BaHotkeys.Register();
 			failed = false;
 			BaLog.Note("大地圖：已載入");
 		}
@@ -131,6 +132,7 @@ internal static partial class BaSonarMap
 		view?.Dispose(); view = null; map = null; ready = false;
 		try { BaReporter.Dispose(); } catch { }
 		try { BaLeaveButton.Dispose(); } catch { }
+		BaHotkeys.Forget();
 		eyeIcon?.Dispose(); eyeIcon = null; eyeFailed = false;
 		zoneGlow?.Dispose(); zoneLine?.Dispose(); zoneGlow = zoneLine = null; zoneShown = -1; zoneAge = -1f;
 		radField?.Dispose(); radField = null; layout = null; disp.Clear();
@@ -173,7 +175,27 @@ internal static partial class BaSonarMap
 		Restore(); ShowOriginalNews(); drawing = false; ready = false; failed = true;
 		try { view?.Dispose(); } catch { }
 		view = null;
-		BaLog.LogError("大地圖出錯，已變回原版：" + e);
+		BaLog.LogError("大地圖出錯，已變回原版（開著大地圖按切換鍵可以再試一次，預設 F8）：" + e);
+	}
+
+	// ───────── 快捷鍵：原版大地圖／立體聲納地圖互換 ─────────
+	// 只在大地圖開著時檢查（官方每格更新大地圖時才會經過這裡），不另外掛任何每格執行的東西；正在打字時不算。
+	// 切到原版＝走跟出錯時同一條路（還原座標、放回官方新聞列、之後全部由官方畫），只是畫布留著；
+	// 切回來＝當成剛開地圖重新準備一次。出錯退回原版之後也可以按同一個鍵再試一次。
+	private static void ToggleKey()
+	{
+		if (!BaHotkeys.Hit(BaHotkeys.Vanilla)) { return; }
+		if (failed)
+		{
+			failed = false; map = null; ready = false; drawing = false; recenter = true;
+			BaLog.Note("大地圖：已切回立體聲納地圖");
+		}
+		else
+		{
+			Restore(); ShowOriginalNews(); drawing = false; ready = false; failed = true; updating = hovering = false;
+			try { view?.ReleaseTargets(); } catch { }
+			BaLog.Note("大地圖：已切到原版，切回的鍵：" + BaHotkeys.Vanilla);
+		}
 	}
 
 	// ───────── 換座標／還原 ─────────
@@ -261,6 +283,7 @@ internal static partial class BaSonarMap
 	private static void UpdatePrefix(Map __instance, CampaignMode campaign, GUICustomComponent mapContainer)
 	{
 		updating = hovering = false;
+		if (campaign != null && mapContainer != null) { try { ToggleKey(); } catch (Exception e) { Fail(e); } }
 		if (failed || campaign == null || mapContainer == null || mapContainer.Rect.Width < 64 || mapContainer.Rect.Height < 64) { return; }
 		try
 		{
@@ -333,6 +356,7 @@ internal static partial class BaSonarMap
 			if (PlayerInput.SecondaryMouseButtonHeld() || PlayerInput.MidButtonHeld()) { rightUpFrames = 0; rightUpAt = -1; } else if (rightDragged || rightMoved > 0f) { if (++rightUpFrames > 3) { rightDragged = false; rightMoved = 0f; rightUpAt = -1; } }
 			if (layout != null && !PlayerInput.PrimaryMouseButtonHeld()) { Vector2 c1 = layout.Center; float r1 = layout.R * SonarView.W, d1 = Vector2.Distance(camFocus, c1); if (d1 > r1) { Vector2 tgt = c1 + (camFocus - c1) / d1 * r1; camFocus = Vector2.Lerp(camFocus, tgt, 1f - MathF.Exp(-deltaTime * 8f)); m.DrawOffset = -layout.ToMap(camFocus); ourMove = true; } }   // 照網頁：超出戰役範圍時鏡頭平滑彈回
 			if (PlayerInput.PrimaryMouseButtonClicked() && GUI.IsMouseOn(mapContainer) && OverRect(mapContainer.Rect).Contains(PlayerInput.MousePosition)) { ToggleOver(m, sub); }
+			else if (BaHotkeys.Hit(BaHotkeys.Over)) { ToggleOver(m, sub); }   // 熱鍵（預設 F7）：跟左上角按鈕同一個動作
 			BaReporter.UpdateButton(GUI.IsMouseOn(mapContainer), deltaTime);
 			if (GUI.MouseOn == mapContainer && PlayerInput.PrimaryMouseButtonClicked() && m.HighlightedLocation == null)
 			{
@@ -374,7 +398,7 @@ internal static partial class BaSonarMap
 	// 在大地圖分頁時右鍵只用來按住旋轉，不再關地圖（原版放開右鍵就關）；關地圖用 Esc，其他分頁照原版
 	private static bool ShowUIPrefix(CampaignMode __instance, bool value)
 	{
-		if (value || PlayerInput.KeyHit(Microsoft.Xna.Framework.Input.Keys.Escape)) { return true; }
+		if (value || failed || PlayerInput.KeyHit(Microsoft.Xna.Framework.Input.Keys.Escape)) { return true; }   // 原版大地圖時右鍵照原版關地圖
 		bool block = PlayerInput.SecondaryMouseButtonClicked() && __instance?.CampaignUI?.SelectedTab == CampaignMode.InteractionType.Map;
 		closeBlocked = block; return !block;
 	}
@@ -887,15 +911,30 @@ internal static partial class BaSonarMap
 		if (navFor != here)
 		{
 			navFor = here; navGoal = null;
-			var front = new List<Location> { here };
+			var front = new List<Location> { here }; var fronts = new List<List<Location>>();
 			for (int k = 0; k < 3; k++)
 			{
 				var next = new HashSet<Location>();
 				foreach (Location x in front) { if (!navDist.TryGetValue(x, out int dx)) { continue; } foreach (LocationConnection c in x.Connections) { Location y = c.OtherLocation(x); if (y != null && navDist.TryGetValue(y, out int dy) && dy == dx - 1) { next.Add(y); } } }
 				if (next.Count == 0) { break; }
-				front = new List<Location>(next);
+				front = new List<Location>(next); fronts.Add(front);
 			}
-			if (front.Count > 0 && front[0] != here) { Vector2 sum = Vector2.Zero; foreach (Location x in front) { sum += D(x); } navGoal = sum / front.Count; }
+			// 大方向不能指錯（照網頁 NAVG）：先用前三站的平均；跟任何一個真正的下一站差超過 45°（死角：要先往回走再繞過去）就改用前兩站、再不行用下一站；
+			// 兩條一樣近又分很開時指比較接近大方向的那一站
+			if (fronts.Count > 0)
+			{
+				Vector2 o = D(here); List<Location> nx = fronts[0];
+				Vector2 Avg(List<Location> f) { Vector2 sum = Vector2.Zero; foreach (Location x in f) { sum += D(x); } return sum / f.Count; }
+				float Ang(Vector2 p) => MathF.Atan2(p.Y - o.Y, p.X - o.X);
+				float Off(Vector2 g) { float a = Ang(g), best = 9f; foreach (Location y in nx) { best = Math.Min(best, MathF.Abs(MathHelper.WrapAngle(a - Ang(D(y))))); } return best; }
+				for (int k = fronts.Count - 1; k >= 0 && navGoal == null; k--) { Vector2 g = Avg(fronts[k]); if (Off(g) <= MathHelper.PiOver4) { navGoal = g; } }
+				if (navGoal == null)
+				{
+					float a3 = Ang(Avg(fronts[fronts.Count - 1])); Location b = nx[0];
+					foreach (Location y in nx) { if (MathF.Abs(MathHelper.WrapAngle(Ang(D(y)) - a3)) < MathF.Abs(MathHelper.WrapAngle(Ang(D(b)) - a3))) { b = y; } }
+					navGoal = D(b);
+				}
+			}
 		}
 		if (navGoal == null) { return; }
 		Vector2 d = navGoal.Value - D(here); float len = d.Length(); if (len < 1f) { return; }

@@ -488,7 +488,7 @@ internal sealed class SonarView : IDisposable
 		Set("Fog", FogTurned, FogPing, 0f, 0f);
 		Set("Px", 0f, 0f, 0f, 0f);
 
-		RenderTargetBinding[] oldTargets = device.GetRenderTargets(); Rectangle oldScissor = device.ScissorRectangle;
+		RenderTargetBinding[] oldTargets = device.GetRenderTargets(); Rectangle oldScissor = device.ScissorRectangle; SamplerState oldS0 = device.SamplerStates[0], oldS1 = device.SamplerStates[1];   // 取樣器也要還原：我們的著色器會把 0、1 號設成夾邊，官方的水面著色器靠 1 號維持「重複」，而且只在視線效果開著時才自己設回去
 		BlendState oldBlend = device.BlendState; DepthStencilState oldDepth = device.DepthStencilState; RasterizerState oldRaster = device.RasterizerState;
 		try
 		{
@@ -620,7 +620,7 @@ internal sealed class SonarView : IDisposable
 		{
 			quadCount = 0; triCount = 0; device.Textures[0] = null; device.Textures[1] = null;
 			if (oldTargets.Length == 0) { device.SetRenderTarget(null); } else { device.SetRenderTargets(oldTargets); }
-			device.ScissorRectangle = oldScissor; device.BlendState = oldBlend; device.DepthStencilState = oldDepth; device.RasterizerState = oldRaster;
+			device.ScissorRectangle = oldScissor; device.BlendState = oldBlend; device.DepthStencilState = oldDepth; device.RasterizerState = oldRaster; device.SamplerStates[0] = oldS0 ?? SamplerState.LinearWrap; device.SamplerStates[1] = oldS1 ?? SamplerState.LinearWrap;
 		}
 		if (chunks.Count > 40)
 		{
@@ -653,7 +653,7 @@ internal sealed class SonarView : IDisposable
 		{
 			hud?.Dispose(); hud = new RenderTarget2D(device, width, height, false, SurfaceFormat.Color, DepthFormat.None, Quality < 2 ? 4 : 0, RenderTargetUsage.DiscardContents);
 		}
-		RenderTargetBinding[] oldTargets = device.GetRenderTargets(); Rectangle oldScissor = device.ScissorRectangle;
+		RenderTargetBinding[] oldTargets = device.GetRenderTargets(); Rectangle oldScissor = device.ScissorRectangle; SamplerState oldS0 = device.SamplerStates[0], oldS1 = device.SamplerStates[1];   // 取樣器也要還原：我們的著色器會把 0、1 號設成夾邊，官方的水面著色器靠 1 號維持「重複」，而且只在視線效果開著時才自己設回去
 		BlendState oldBlend = device.BlendState; DepthStencilState oldDepth = device.DepthStencilState; RasterizerState oldRaster = device.RasterizerState;
 		try
 		{
@@ -728,7 +728,7 @@ internal sealed class SonarView : IDisposable
 		{
 			quadCount = 0;
 			if (oldTargets.Length == 0) { device.SetRenderTarget(null); } else { device.SetRenderTargets(oldTargets); }
-			device.ScissorRectangle = oldScissor; device.BlendState = oldBlend; device.DepthStencilState = oldDepth; device.RasterizerState = oldRaster;
+			device.ScissorRectangle = oldScissor; device.BlendState = oldBlend; device.DepthStencilState = oldDepth; device.RasterizerState = oldRaster; device.SamplerStates[0] = oldS0 ?? SamplerState.LinearWrap; device.SamplerStates[1] = oldS1 ?? SamplerState.LinearWrap;
 		}
 	}
 
