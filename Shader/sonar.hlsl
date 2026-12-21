@@ -19,6 +19,9 @@ SamplerState Smp : register(s0); SamplerState Smp2 : register(s1);
 static const float PI2 = 6.2831853;
 static const float WAKE = 0.55, FRONT = 0.95;          // 啟動：偵測波從潛艇往外，每秒 0.95 個檯面半徑
 static const float3 AZ = float3(0.30, 0.62, 1.0), AH = float3(0.22, 0.74, 1.0);
+// 12-21 定案（工作坊留言：地形太亮、特效太雜；在網頁試看頁選的）：地形整體亮度 75%；掃光（掃描拖尾、掃過發亮、聲納照明帶、桌面殘光）另外再乘 75%
+static const float TD = 0.75, SD = 0.75;
+static const float SL = 0.9;   // 12-21 定案：順時針掃描線（和它的拖尾、殘光）縮短 10%；主動聲納的範圍不變
 // 海域配色（低、中、高處），順序：寒冷深穴、歐羅巴海脊、無光海原、淵洋、熱液廢土
 static const float3 LOW[5] = { float3(30, 111, 106) / 255, float3(29, 106, 116) / 255, float3(28, 88, 124) / 255, float3(34, 70, 124) / 255, float3(110, 51, 42) / 255 };
 static const float3 MID[5] = { float3(62, 141, 180) / 255, float3(58, 134, 168) / 255, float3(58, 105, 166) / 255, float3(76, 88, 158) / 255, float3(168, 90, 60) / 255 };
@@ -52,15 +55,17 @@ float PingRing(float2 u)
     return (exp(-pow(q / (w * 1.3), 2)) * 0.42 + exp(-max(q, 0) * 13) * step(0, q) * 0.16) * smoothstep(2.3, 1.5, front) * smoothstep(0.985, 0.82, length(u)) * Ping.y;
 }
 // 戰爭迷霧（照網頁）：Tex.g＝該打開的視野（＝聲納照得到的範圍）、Tex.b＝已經打開的視野；邊緣加雜訊、柔邊。
-// 新的區域要等順時針掃描線掃過、或聲納波推到，才真的打開。回傳 x＝該打開的、y＝現在打開的
-float2 FogAt(float2 u)
+// 新的區域要等順時針掃描線掃過、或聲納波推到，才真的打開。回傳 x＝該打開的、y＝現在打開的、z＝這一點的戰役進度（貼圖 R，輻射用）
+// 省工（12-21，外觀不變）：邊緣雜訊最多 ±0.1625，貼圖值離交界 0.36～0.64 超過這個量時加不加結果都一樣（整片打開或整片沒打開），就不算
+float3 FogAt(float2 u)
 {
     float2 fq = (u * View.z + View.xy) * Boot.z, fz = fq * Boot.w; float3 tx = Tex.Sample(Smp, saturate(fq)).rgb;
-    float nz = (FBM(fz * 0.33 + 2.7) - 0.5) * 0.235 + (FBM(fz * 1.2 + 6.1) - 0.5) * 0.09;
+    float nz = 0;
+    [branch] if ((tx.g > 0.197 && tx.g < 0.803) || (tx.b > 0.197 && tx.b < 0.803)) { nz = (FBM(fz * 0.33 + 2.7) - 0.5) * 0.235 + (FBM(fz * 1.2 + 6.1) - 0.5) * 0.09; }
     float fT = smoothstep(0.36, 0.64, tx.g + nz), fO = smoothstep(0.36, 0.64, tx.b + nz);
     float2 v = u - Rad.zw; float p = frac((Sweep.x - atan2(v.y, v.x)) / PI2);
     float rv = max(smoothstep(0, 0.02, Fog.x - p), smoothstep(0, 0.06, Fog.y - length(u - Sweep.zw)));
-    return float2(fT, max(fO, fT * rv));
+    return float3(fT, max(fO, fT * rv), tx.r);
 }
 float LineDist(float k) { float w = max(fwidth(k), 1e-5); return abs(frac(k - 0.5) - 0.5) / w; }
 
@@ -79,10 +84,11 @@ float4 TerrainPS(TOut i) : SV_TARGET
     clip(min(0.999 - r, h + 5));
     float f = i.Col.r * 4; float2 wq0 = (u * View.z + View.xy) * Boot.z, zq0 = wq0 * Boot.w;
     // 戰爭迷霧（照網頁）：貼圖 G＝看得到的站點周圍一圈，邊緣加雜訊、柔邊
-    float2 fg = FogAt(u); float seen = fg.y, ls = 1;
+    float3 fg = FogAt(u); float seen = fg.y, ls = 1;
     {   // 海域交界照網頁：雜訊讓兩邊地盤互相穿插（不規則領地邊緣，不是一條線）
+        // 省工：海域中間（編號是整數，ze 幾乎是 0）雜訊乘出來是 0，不算；只有交界附近才算
         float2 zq = (u * View.z + View.xy) * Boot.z * Boot.w; float fz = frac(f), ze = smoothstep(0, 0.35, min(fz, 1 - fz));
-        f = clamp(f + (FBM(zq * 0.07 + 1.3) - 0.5) * 1.0 * ze + (FBM(zq * 0.22 + float2(3.1, 5.7)) - 0.5) * 1.4 * ze + (FBM(zq * 0.6 + 9.2) - 0.5) * 0.35 * ze, 0, 4);
+        [branch] if (ze > 0.002) { f = clamp(f + (FBM(zq * 0.07 + 1.3) - 0.5) * 1.0 * ze + (FBM(zq * 0.22 + float2(3.1, 5.7)) - 0.5) * 1.4 * ze + (FBM(zq * 0.6 + 9.2) - 0.5) * 0.35 * ze, 0, 4); }
     }
     float3 low = Pal(f, 0), mid = Pal(f, 1), hi = Pal(f, 2);
     float k = h / 9, k2 = h / 45, w = fwidth(k), d = LineDist(k), d2 = LineDist(k2);
@@ -98,27 +104,32 @@ float4 TerrainPS(TOut i) : SV_TARGET
     float body = (0.05 + 0.17 * smoothstep(-20, 61, h)) * (0.75 + 0.25 * e);
     float2 s = SweepAt(u); float sw = s.x;
     // 順時針掃描和主動聲納的範圍（Cam.w，檯面半徑＝1）＝戰爭迷霧在所在站的視野圈，邊緣跟迷霧一樣寬
-    float RR = Cam.w, rng = fg.x * (1 - smoothstep(RR, RR * 1.5, length(u - Rad.zw))), png = fg.x * (1 - smoothstep(RR, RR * 1.5, length(u - Sweep.zw)));   // 到刻度圈第二圈全亮、第三圈淡完，而且只在視野區域內
-    float tr = pow(sw, 4) * 0.75 * (0.45 + 0.9 * hn) * rng;
-    float edT = s.y * 10, edgeT = (exp(-edT * edT * 900) * 0.5 + exp(-edT * 5) * 0.10) * rng;
+    float RR = Cam.w, rng = fg.x * (1 - smoothstep(RR * SL, RR * 1.5 * SL, length(u - Rad.zw))), png = fg.x * (1 - smoothstep(RR, RR * 1.5, length(u - Sweep.zw)));   // 到刻度圈第二圈全亮、第三圈淡完，而且只在視野區域內
+    float tr = pow(sw, 4) * 0.75 * (0.45 + 0.9 * hn) * rng * SD;
+    float edT = s.y * 10, edgeT = (exp(-edT * edT * 900) * 0.5 + exp(-edT * 5) * 0.10) * rng * SD;
     float mc = max(c.r, max(c.g, c.b)); float3 lc = lerp(c, c / max(mc, 1e-3) * 0.92, 0.45);
     float3 cb = lerp(c, float3(0.10, 0.32, 0.85) * mc, 0.3 * smoothstep(0, 0.25, c.b - c.r));
     float3 o = cb * body * (1 + tr * 1.1) + lc * (core + halo + core2 + halo2) * (0.62 + tr * 0.75);
     o += float3(0.45, 0.85, 0.80) * edgeT * (1.2 + 1.8 * hn);
-    float tw = pow(sw, 14) * rng;                                                      // 順時針掃過：等高線和地面亮起，約 1.5 秒淡出
+    float tw = pow(sw, 14) * rng * SD;                                                    // 順時針掃過：等高線和地面亮起，約 1.5 秒淡出
     o += lerp(lc, float3(0.20, 0.80, 0.62), 0.2) * (core * 1.2 + core2 + halo * 0.8 + halo2 * 0.8) * tw * 3.2 + cb * body * tw * 1.6;
-    float G = PingBand(u) * png, Gf = PingFront(u) * png, flick = 0.45 + 0.75 * FBM(u * 11 + float2(-t * 0.5, t * 0.38));   // 主動聲納：等高線用海域色帶一點綠亮起
-    o += lerp(lc, float3(0.20, 0.80, 0.62), 0.2) * (core + core2 + halo * 0.6) * (Gf * 4.5 + G * 1.2) * (0.55 + 0.45 * hn) * flick;
+    float G = PingBand(u) * png * SD, Gf = PingFront(u) * png * SD, gs = Gf * 4.5 + G * 1.2;   // 主動聲納：等高線用海域色帶一點綠亮起
+    [branch] if (gs > 0.0002)   // 省工：聲納波沒照到的地方（沒打聲納、範圍外、迷霧裡、波前還沒到）這一項是 0，閃爍的雜訊不算
+    {
+        float flick = 0.45 + 0.75 * FBM(u * 11 + float2(-t * 0.5, t * 0.38));
+        o += lerp(lc, float3(0.20, 0.80, 0.62), 0.2) * (core + core2 + halo * 0.6) * gs * (0.55 + 0.45 * hn) * flick;
+    }
     // 啟動時地形長出來的邊（側對鏡頭的三角形法線是 0，要擋掉，不然泛光會擴成黑塊）
     float gw = Grow(u); float3 cr = cross(ddx(i.W), ddy(i.W)); float cl = dot(cr, cr);
     float steep = cl > 1e-14 ? smoothstep(0.25, 0.8, 1 - abs(cr.y) * rsqrt(max(cl, 1e-14))) : 0;
     o += AZ * steep * gw * (1 - gw) * 2;
     o *= lerp(0.42, 1, seen);                                                // 還沒被聲納偵測到的山體只是暗一點，不是全黑
-    if (Rad.y > 0.5)
+    float xb = (Rad.x * 1.1 - fg.z) * 8000;   // 離輻射前緣多遠（不含雜訊）；fg.z＝這一點的面積排名（範圍外取最近邊緣，100% 時整片蓋到）（照網頁：0～100% 線性蓋滿整張桌面）
+    [branch] if (Rad.y > 0.5 && xb > -800)   // 省工：前緣的雜訊最多 ±460，離前緣還有 800 以上的地方完全不受輻射影響（差異小於十萬分之一），不算
     {
-        float2 wp = u * View.z + View.xy, bq = wp * Boot.z, wq = bq * Boot.w; float pr = Tex.Sample(Smp, saturate(bq)).r;   // 這一點的面積排名（範圍外取最近邊緣，100% 時整片蓋到）（照網頁：0～100% 線性蓋滿整張桌面）
+        float2 wq = zq0; float pr = fg.z;
         float dom = 1;
-        float x = (Rad.x * 1.1 - pr) * 8000 + (FBM(wq * 0.16 + float2(t * 0.02, -t * 0.015)) - 0.5) * 700 + (FBM(wq * 0.55 - float2(t * 0.035, t * 0.02)) - 0.5) * 220;   // 前緣不規則、緩緩蠕動
+        float x = xb + (FBM(wq * 0.16 + float2(t * 0.02, -t * 0.015)) - 0.5) * 700 + (FBM(wq * 0.55 - float2(t * 0.035, t * 0.02)) - 0.5) * 220;   // 前緣不規則、緩緩蠕動
         float inside = smoothstep(0, 350, x) * (0.85 + 0.15 * FBM(wq * 0.3 - t * 0.01)) * dom;
         float wave = 0.75 + 0.25 * sin(pr * 400 + h * 0.08 - t * 1.3);
         o = lerp(o, RadColor.rgb * (body * 1.5 + (core2 + halo2) * 0.5) * wave, inside * 0.62);
@@ -126,6 +137,7 @@ float4 TerrainPS(TOut i) : SV_TARGET
         o += RadColor.rgb * (exp(-abs(x) * 0.03) * 0.22 + step(0, x) * exp(-x * 0.006) * 0.06) * dom;
     }
     float m = smoothstep(1.0, 0.76, r) * saturate(Since(u) * 5);
+    o *= TD;
     float lo = max(o.r, max(o.g, o.b)); float3 oc = o * ((1 - exp(-lo * 1.35)) / max(lo, 1e-4));
     return float4(oc * m, saturate(body * 2.6 + core2 * 0.25 + G * core2 * hn * 0.3) * 0.9 * m);
 }
@@ -154,9 +166,9 @@ float4 FloorPS(FOut i) : SV_TARGET
 {
     float2 u = i.UV; float r = length(u), an = atan2(u.y, u.x), t = View.w;
     float inside = 1 - smoothstep(0.985, 1.0, r), far = smoothstep(2.6, 0.9, r);
-    float2 fg = FogAt(u); float RR = Cam.w, png = fg.x * (1 - smoothstep(RR, RR * 1.5, length(u - Sweep.zw)));     // 聲納範圍（照網頁）
+    float3 fg = FogAt(u); float RR = Cam.w, png = fg.x * (1 - smoothstep(RR, RR * 1.5, length(u - Sweep.zw)));     // 聲納範圍（照網頁）
     float dotv = Dots(u);
-    float pingRes = step(0, Sweep.y * Ping.x - length(u - Sweep.zw)) * exp(-max(Sweep.y - length(u - Sweep.zw) / max(Ping.x, 1e-3), 0) * 1.35) * PingFade() * png;
+    float pingRes = step(0, Sweep.y * Ping.x - length(u - Sweep.zw)) * exp(-max(Sweep.y - length(u - Sweep.zw) / max(Ping.x, 1e-3), 0) * 1.35) * PingFade() * png * SD;
     float3 c = float3(0.006, 0.026, 0.037) * (1.25 - 0.45 * min(r, 1.6));
     c += float3(0.20, 0.42, 0.46) * dotv * (0.10 + 0.14 * inside + pingRes * 0.5 * inside) * far;
     float2 v = u - Rad.zw; float rs = length(v);                              // 從潛艇量的距離
@@ -174,21 +186,23 @@ float4 FloorPS(FOut i) : SV_TARGET
     float a1 = saturate(Arc(an - t * 0.04, 0.2, 1.5) + Arc(an - t * 0.04, 3.3, 1.1)), a2 = saturate(Arc(an + t * 0.06, 1.9, 1.9) + Arc(an + t * 0.06, 5.0, 1.2));
     c += f2.yzw * f2.x * a1 * (Thin(r - 1.045, 0.0022) * 0.42 + exp(-abs(r - 1.045) * 60) * 0.07);
     c += f3.yzw * f3.x * a2 * (Thin(r - 1.078, 0.0004) * 0.34);
-    if (Boot.x < 3)                                                          // 啟動：中心一閃、往外推的亮波和點陣
+    float2 P = u * 10; float gw = fwidth(P.x * 5);                           // 要用到相鄰像素的量放在判斷外面，下面才能真的跳過
+    [branch] if (Boot.x < 3)                                                 // 啟動：中心一閃、往外推的亮波和點陣（開機 3 秒後整段不算）
     {
         float a = Boot.x, b = saturate((a - 0.08) / 0.42), fr = (1 - pow(1 - b, 3)) * 10, fd = exp(-max(a - 0.42, 0) * 5) * step(0.08, a);
         float R = r * 10, RS = r * 10, ins = 1 - smoothstep(9.85, 10, R);
-        float2 P = u * 10, gq = frac(P * 5) - 0.5; float gw = fwidth(P.x * 5);
+        float2 gq = frac(P * 5) - 0.5;
         float dm = (1 - smoothstep(0.12, 0.12 + gw * 1.5, length(gq))) * (1 - smoothstep(0.3, 0.6, gw));
         c += AZ * smoothstep(fr + 0.04, fr - 0.3, RS) * ins * (0.16 + 0.55 * dm) * fd + AZ * exp(-RS * 0.6) * 0.7 * fd;
         c += (AH * exp(-pow((RS - fr) / 0.05, 2)) * 1.5 + AZ * exp(-abs(RS - fr) * 1.4) * 0.45) * fd * smoothstep(10.6, 9.7, R);
         float ig = smoothstep(0, 0.02, a) * (1 - smoothstep(0.1, 0.3, a)) * (0.55 + 0.45 * step(0.5, frac(a * 26)));
         c += AH * (exp(-RS * RS * 30) * 3 + exp(-RS * 2.5) * 0.5) * ig;
     }
-    if (Rad.y > 0.5)
+    float xb = (Rad.x * 1.1 - fg.z) * 8000;
+    [branch] if (Rad.y > 0.5 && xb > -800 && inside > 0)                     // 省工：桌面外、離輻射前緣還很遠的地方不算（同地形）
     {
         float2 bq = (u * View.z + View.xy) * Boot.z, wq = bq * Boot.w; float dom = 1;
-        float x = (Rad.x * 1.1 - Tex.Sample(Smp, saturate(bq)).r) * 8000 + (FBM(wq * 0.16 + float2(t * 0.02, -t * 0.015)) - 0.5) * 700 + (FBM(wq * 0.55 - float2(t * 0.035, t * 0.02)) - 0.5) * 220;
+        float x = xb + (FBM(wq * 0.16 + float2(t * 0.02, -t * 0.015)) - 0.5) * 700 + (FBM(wq * 0.55 - float2(t * 0.035, t * 0.02)) - 0.5) * 220;
         c = lerp(c, c * 0.5 + RadColor.rgb * 0.075, smoothstep(0, 350, x) * inside * dom);          // 只畫在桌面內（照網頁）
         c += RadColor.rgb * (exp(-abs(x) * 0.03) * 0.14 + step(0, x) * exp(-x * 0.006) * 0.04) * inside * dom;
     }
@@ -198,15 +212,26 @@ float4 FloorPS(FOut i) : SV_TARGET
     }
     return float4(c, 1);
 }
+// 桌面外圍（離桌心 1.2 個半徑以外）：只有底色、淡淡的點陣、開機時中心那一閃的餘光，跟 FloorPS 在那個範圍算出來的一樣。
+// 省工（12-21，外觀不變）：外圍占畫面三到四成，那裡迷霧、刻度圈、聲納圈、外框、輻射全部是 0，不必跑整段檯面著色
+float4 FloorFarPS(FOut i) : SV_TARGET
+{
+    float2 u = i.UV; float r = length(u), far = smoothstep(2.6, 0.9, r);
+    float3 c = float3(0.006, 0.026, 0.037) * (1.25 - 0.45 * min(r, 1.6));
+    c += float3(0.20, 0.42, 0.46) * Dots(u) * 0.10 * far;
+    c *= lerp(0.12, 1, saturate(Since(u) * 6 + 1));
+    [branch] if (Boot.x < 3) { float a = Boot.x, fd = exp(-max(a - 0.42, 0) * 5) * step(0.08, a); c += AZ * exp(-r * 10 * 0.6) * 0.7 * fd; }
+    return float4(c, 1);
+}
 // 掃描線在檯面上的殘光：只畫在沒有地形的空處（深度測試擋掉有地形的地方），疊加
 float4 FloorSweepPS(FOut i) : SV_TARGET
 {
     float2 u = i.UV; float r = length(u); float inside = 1 - smoothstep(0.985, 1.0, r), far = smoothstep(2.6, 0.9, r);
-    float2 s = SweepAt(u); float tr = pow(s.x, 5), tw = pow(s.x, 14), ed = s.y, rs = length(u - Rad.zw), rng = FogAt(u).x * (1 - smoothstep(Cam.w, Cam.w * 1.5, rs));
+    float2 s = SweepAt(u); float tr = pow(s.x, 5), tw = pow(s.x, 14), ed = s.y, rs = length(u - Rad.zw), rng = FogAt(u).x * (1 - smoothstep(Cam.w * SL, Cam.w * 1.5 * SL, rs));
     float3 c = float3(0.20, 0.42, 0.46) * Dots(u) * (tr * 0.35 + tw * 1.2) * far * inside
              + (float3(0.07, 0.27, 0.26) * tr * 0.34 + float3(0.05, 0.20, 0.20) * tw * 0.5) * inside
              + inside * float3(0.45, 0.85, 0.80) * (exp(-ed * ed * 90000) * 0.30 + exp(-ed * 45) * 0.06) * smoothstep(0.02, 0.15, rs);
-    c *= saturate(Since(u) * 6 + 1) * rng;
+    c *= saturate(Since(u) * 6 + 1) * rng * SD;
     return float4(c, 0);
 }
 
