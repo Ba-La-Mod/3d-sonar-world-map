@@ -15,6 +15,9 @@ internal sealed class SonarView : IDisposable
 	// 移動中的派系潛艇：Vis＝出現程度（桌緣、啟動波）
 	internal struct Traveler { internal Vector2 Pos, Heading; internal Color Color; internal bool Attack, Flash; internal float Vis; }   // Attack＝衝著玩家來的（紅）；Flash＝官方任務圖示設了 pulsate（會閃）
 	internal readonly List<Route> Routes2 = new List<Route>();
+	// 潛艇路徑線蓋住的航線段（12-21）：這些航線上、靠近這些點的靜態虛線不畫，改由路徑線取代
+	internal readonly HashSet<Vector2[]> CoverPaths = new HashSet<Vector2[]>(); internal readonly List<Vector2> CoverPts = new List<Vector2>();
+	private bool CoverHit(Vector2 p, float r) { float rr = r * r; for (int i = 0; i < CoverPts.Count; i++) { if (Vector2.DistanceSquared(CoverPts[i], p) < rr) { return true; } } return false; }
 	internal readonly List<Traveler> Travelers = new List<Traveler>();
 	internal const float W = Top / 2.9f;                         // 網頁 1 單位＝多少地圖單位（網頁立柱高 2.9）
 	internal float PinScale => Math.Max(0.5f, Zoom) / Zoom;      // 拉遠時圖示、立柱只縮到一半（網頁 sc2＝max(.5,s)）
@@ -22,7 +25,8 @@ internal sealed class SonarView : IDisposable
 
 	internal const float Top = 95f;          // 圖示離檯面的高度
 	private const float Distance = 2.55f, Near = 0.3f, Far = 9f;   // 照網頁：鏡頭距離＝桌面半徑 2.55 倍（網頁 25.5／10）
-	private const float Cell = 2.5f, Margin = 60f;              // 地形格距：網頁比例下起伏比以前密一倍，格子也密一倍
+	private const float Cell = 2.5f;                            // 地形格距：網頁比例下起伏比以前密一倍，格子也密一倍
+	private const int TileRows = 512;                            // 地形一塊有幾排：左右、上下都切塊，桌面照到哪就鋪到哪，沒有邊界（12-22：上下以前只多鋪一點，拖到邊緣會看到一大片黑）
 	private const int ChunkCells = 32;
 
 	private sealed class Chunk { internal VertexBuffer Buffer; internal VertexPositionColor[] Data; internal int Version; internal int Used; }
@@ -52,8 +56,8 @@ internal sealed class SonarView : IDisposable
 
 	private readonly GraphicsDevice device;
 	private readonly Effect effect;
-	private readonly Dictionary<int, Chunk> chunks = new Dictionary<int, Chunk>();
-	private IndexBuffer indices; private int rows, frame;
+	private readonly Dictionary<(int, int), Chunk> chunks = new Dictionary<(int, int), Chunk>();
+	private IndexBuffer indices; private int frame;
 	private RenderTarget2D target;
 	internal int Width, Height;                                             // 畫面大小；畫布可能比較小（降畫質時）
 	internal int Quality;                                                   // 0＝原本、1＝關抗鋸齒＋八成解析度、2＝六成解析度
@@ -71,9 +75,10 @@ internal sealed class SonarView : IDisposable
 	internal SonarView(GraphicsDevice device, byte[] shader) { this.device = device; effect = new Effect(device, shader); }
 
 	// 照網頁：桌面半徑＝網頁 10 單位；拉遠（scale<1）地圖在桌上縮小，拉近（push>1）鏡頭往 target 推進
+	internal const float CamIn = 1.15f;   // 12-21 定案（照網頁）：鏡頭固定再推近 15%，桌面畫大一點（工作坊留言：繪圖範圍太小）；看整張戰役時也一樣
 	internal void SetView(int width, int height, Vector2 focus, float tableScale, float push, Vector2 target, float yaw, float pitch)
 	{
-		Focus = focus; Zoom = Math.Min(tableScale, 1f); Push = Math.Max(push, 1f); Target = target; Yaw = yaw; Pitch = pitch;
+		Focus = focus; Zoom = Math.Min(tableScale, 1f); Push = Math.Max(push, 1f) * CamIn; Target = target; Yaw = yaw; Pitch = pitch;
 		(sy, cy) = MathF.SinCos(yaw); (sp, cp) = MathF.SinCos(pitch);
 		pxR = height * 0.603f * Math.Min(1f, width / (float)Math.Max(1, height) / 1.42f);   // 照網頁：桌面半徑＝畫面高 0.603 倍，畫面太窄時跟著縮
 		Radius = 10f * W / Zoom; scale = pxR * Distance; dist = Distance / Push;
@@ -188,11 +193,11 @@ internal sealed class SonarView : IDisposable
 	internal float TerrainK => MathHelper.Lerp(0.45f, 1f, Zoom) / Zoom;   // 地形高度倍率：拉遠時照網頁 mix(.45,1,s)
 	internal float Ground(Vector2 m) { return Math.Max(BaseHeight(m) * 0.30f, 0f) * TerrainK; }   // 站點都在航線上，水道裡的高度
 
-	private Chunk GetChunk(int index, ref int budget)
+	private Chunk GetChunk(int index, int tier, ref int budget)
 	{
-		if (rows == 0)
+		const int rows = TileRows + 1;
+		if (indices == null)
 		{
-			rows = (int)((MapHeight + Margin * 2f) / Cell) + 1;
 			var idx = new ushort[ChunkCells * (rows - 1) * 6]; int n = 0, w = ChunkCells + 1;
 			for (int y = 0; y < rows - 1; y++) for (int x = 0; x < ChunkCells; x++)
 			{
@@ -201,21 +206,25 @@ internal sealed class SonarView : IDisposable
 			}
 			indices = new IndexBuffer(device, IndexElementSize.SixteenBits, idx.Length, BufferUsage.WriteOnly); indices.SetData(idx);
 		}
-		if (!chunks.TryGetValue(index, out Chunk chunk))
+		if (!chunks.TryGetValue((index, tier), out Chunk chunk))
 		{
 			if (budget-- <= 0) { return null; }
-			float x0 = index * ChunkCells * Cell; int w = ChunkCells + 1;
+			float x0 = index * ChunkCells * Cell, top = tier * TileRows * Cell; int w = ChunkCells + 1;
 			var data = new VertexPositionColor[w * rows]; List<Vector2> segs = SegmentsNear(x0, x0 + ChunkCells * Cell);
+			// 離所有航線都很遠的那幾排（多做出來的邊界大多是這種）：航線壓不到它，高度就是底圖的起伏，不必逐段量距離（結果跟 HeightAt 一樣）
+			const float hk = W / 66f; float segY0 = float.MaxValue, segY1 = float.MinValue, reach = 90f * hk + 1f;
+			for (int i = segs.Count - 2; i >= 0; i -= 2) { if (Math.Max(segs[i].Y, segs[i + 1].Y) < top - reach || Math.Min(segs[i].Y, segs[i + 1].Y) > top + TileRows * Cell + reach) { segs.RemoveRange(i, 2); } }   // 壓不到這一塊的航線不用量
+			for (int i = 0; i < segs.Count; i++) { segY0 = Math.Min(segY0, segs[i].Y); segY1 = Math.Max(segY1, segs[i].Y); }
 			System.Threading.Tasks.Parallel.For(0, rows, y =>
 			{
 				for (int x = 0; x < w; x++)
 				{
-					var m = new Vector2(x0 + x * Cell, -Margin + y * Cell);
-					data[y * w + x].Position = new Vector3(m, HeightAt(m, segs));
+					var m = new Vector2(x0 + x * Cell, top + y * Cell);
+					data[y * w + x].Position = new Vector3(m, m.Y < segY0 - reach || m.Y > segY1 + reach ? Math.Max(BaseHeight(m), -40f * hk) : HeightAt(m, segs));
 				}
 			});
 			chunk = new Chunk { Data = data, Version = -1, Buffer = new VertexBuffer(device, typeof(VertexPositionColor), data.Length, BufferUsage.WriteOnly) };
-			chunks[index] = chunk;
+			chunks[(index, tier)] = chunk;
 		}
 		if (chunk.Version != DiscoveredVersion)
 		{
@@ -238,7 +247,7 @@ internal sealed class SonarView : IDisposable
 	internal void ClearTerrain()
 	{
 		foreach (Chunk c in chunks.Values) { c.Buffer.Dispose(); }
-		chunks.Clear(); indices?.Dispose(); indices = null; rows = 0; rawGround.Clear();
+		chunks.Clear(); indices?.Dispose(); indices = null; rawGround.Clear();
 	}
 
 	// ───── 站點圈與細線 ─────
@@ -247,6 +256,25 @@ internal sealed class SonarView : IDisposable
 		if (quadCount + 6 > quads.Length) { Array.Resize(ref quads, quads.Length * 2); }
 		quads[quadCount++] = new VertexPositionColorTexture(a, color, ua); quads[quadCount++] = new VertexPositionColorTexture(b, color, ub); quads[quadCount++] = new VertexPositionColorTexture(c, color, uc);
 		quads[quadCount++] = new VertexPositionColorTexture(b, color, ub); quads[quadCount++] = new VertexPositionColorTexture(d, color, ud); quads[quadCount++] = new VertexPositionColorTexture(c, color, uc);
+	}
+
+	// 桌面的 16 邊形（檯面、掃描殘光用）。頂點角度含 45 度，外圍那一圈才能剛好接到方形的四個角；頭尾同一點，不留縫
+	private const float FloorIn = 1.224f, SweepIn = 1.02f;                // 外接圓半徑：邊的中點分別離桌心 1.2、1.0（一點不少）
+	private static readonly Vector2[] gon = MakeGon();
+	private static Vector2[] MakeGon() { var g = new Vector2[17]; for (int i = 0; i < 16; i++) { float a = i * MathHelper.TwoPi / 16f; g[i] = new Vector2(MathF.Cos(a), MathF.Sin(a)); } g[16] = g[0]; return g; }
+	private void Disc(float rc, float y)
+	{
+		var c = new Vector3(0f, y, 0f);
+		for (int i = 0; i < 16; i++) { Vector2 a = gon[i] * rc, b = gon[i + 1] * rc; var pb = new Vector3(b.X, y, b.Y); Quad(c, new Vector3(a.X, y, a.Y), pb, pb, Color.White, Vector2.Zero, a, b, b); }
+	}
+	// 16 邊形以外、到邊長 2e 的方形為止的那一圈
+	private void Around(float rc, float e, float y)
+	{
+		for (int i = 0; i < 16; i++)
+		{
+			Vector2 a = gon[i] * rc, b = gon[i + 1] * rc, qa = gon[i] * (e / Math.Max(Math.Abs(gon[i].X), Math.Abs(gon[i].Y))), qb = gon[i + 1] * (e / Math.Max(Math.Abs(gon[i + 1].X), Math.Abs(gon[i + 1].Y)));
+			Quad(new Vector3(a.X, y, a.Y), new Vector3(b.X, y, b.Y), new Vector3(qa.X, y, qa.Y), new Vector3(qb.X, y, qb.Y), Color.White, a, b, qa, qb);
+		}
 	}
 
 	// 地面上的圈（種類見 sonar.hlsl RingPS）：UV.x 每 4 一格記種類，顏色透明度由呼叫的地方給
@@ -496,25 +524,31 @@ internal sealed class SonarView : IDisposable
 			device.Clear(ClearOptions.Target | ClearOptions.DepthBuffer, new Color(1, 4, 7), 1f, 0);
 			device.RasterizerState = noCull; device.BlendState = BlendState.Opaque; device.DepthStencilState = DepthStencilState.None;
 			const float e = 2.7f; float low = -6f / Radius;
-			Quad(new Vector3(-e, low, -e), new Vector3(e, low, -e), new Vector3(-e, low, e), new Vector3(e, low, e), Color.White, new Vector2(-e, -e), new Vector2(e, -e), new Vector2(-e, e), new Vector2(e, e));
-			Flush("Floor");
+			// 檯面分兩塊畫（12-21 省工，外觀不變）：桌心 1.2 個半徑以內跑完整的檯面著色；外圍只有底色和點陣，用簡單的那一支。兩塊剛好拼成原本那一大片，不重疊
+			Disc(FloorIn, low); Flush("Floor");
+			Around(FloorIn, e, low); Flush("FloorFar");
 
 			device.BlendState = blend; device.DepthStencilState = DepthStencilState.Default;
 			effect.CurrentTechnique = effect.Techniques["Terrain"]; effect.CurrentTechnique.Passes[0].Apply();
-			float span = ChunkCells * Cell; int first = (int)MathF.Floor((Focus.X - Radius) / span), last = (int)MathF.Floor((Focus.X + Radius) / span), budget = frame == 1 ? 64 : 3;
-			float y0 = Focus.Y - Radius + Margin, y1 = Focus.Y + Radius + Margin;
+			float span = ChunkCells * Cell, wide = Radius * 1.12f; int first = (int)MathF.Floor((Focus.X - wide) / span), last = (int)MathF.Floor((Focus.X + wide) / span),   /* 桌面外一圈的地形先算好、不畫（著色器在桌緣就裁掉）：拖得快時不會晚一步才冒出來 */ budget = frame == 1 ? 512 : 8;
+			float tall = TileRows * Cell, y0 = Focus.Y - wide, y1 = Focus.Y + wide; int lo = (int)MathF.Floor(y0 / tall), hi = (int)MathF.Floor(y1 / tall);
 			for (int i = first; i <= last; i++)
 			{
-				Chunk c = GetChunk(i, ref budget); if (c == null) { continue; }
-				int r0 = Math.Clamp((int)(y0 / Cell) - 1, 0, rows - 1), r1 = Math.Clamp((int)(y1 / Cell) + 2, 0, rows - 1); if (r1 <= r0) { continue; }
-				device.SetVertexBuffer(c.Buffer); device.Indices = indices;
-				device.DrawIndexedPrimitives(PrimitiveType.TriangleList, 0, r0 * ChunkCells * 6, (r1 - r0) * ChunkCells * 2);
+				float gx = Math.Max(0f, Math.Max(i * span - Focus.X, Focus.X - (i + 1) * span));
+				for (int j = lo; j <= hi; j++)
+				{
+					float gy = Math.Max(0f, Math.Max(j * tall - Focus.Y, Focus.Y - (j + 1) * tall)); if (gx * gx + gy * gy > wide * wide) { continue; }   // 整塊都在圓桌外
+					int r0 = Math.Clamp((int)((y0 - j * tall) / Cell) - 1, 0, TileRows), r1 = Math.Clamp((int)((y1 - j * tall) / Cell) + 2, 0, TileRows); if (r1 <= r0) { continue; }
+					Chunk c = GetChunk(i, j, ref budget); if (c == null || gx * gx + gy * gy > Radius * Radius) { continue; }
+					device.SetVertexBuffer(c.Buffer); device.Indices = indices;
+					device.DrawIndexedPrimitives(PrimitiveType.TriangleList, 0, r0 * ChunkCells * 6, (r1 - r0) * ChunkCells * 2);
+				}
 			}
 			device.SetVertexBuffer(null); device.Indices = null;
 
 			// 掃描線在檯面上的殘光：只在沒有地形的空處（地形寫了深度，擋掉）
 			device.DepthStencilState = DepthStencilState.DepthRead; device.BlendState = blend;
-			Quad(new Vector3(-e, low, -e), new Vector3(e, low, -e), new Vector3(-e, low, e), new Vector3(e, low, e), Color.White, new Vector2(-e, -e), new Vector2(e, -e), new Vector2(-e, e), new Vector2(e, e));
+			Disc(SweepIn, low);                                               // 殘光只存在桌面內（著色器裡桌面外是 0）：只畫桌面那一塊，不再鋪滿整個畫面
 			Flush("FloorSweep");
 
 			float K = PinScale, w = W * K, t = time, top = TopH;
@@ -564,10 +598,11 @@ internal sealed class SonarView : IDisposable
 				float fl = r.On && !r.Passed ? t * 0.6f % 1f : 0f; float pl = 0f; for (int pk = 1; pk < r.Path.Length; pk++) { pl += Vector2.Distance(r.Path[pk - 1], r.Path[pk]); }
 				int n = Math.Clamp((int)MathF.Round(pl / (0.34f * W)), 4, 160);   // 虛線每一段一樣長（照網頁 0.17 單位、間隔一樣長），不再有的長有的短
 				float rw = Math.Max(0.06f * W * px, 3.2f * ui),   /* 粗細照網頁原本的樣子：每種航線一樣粗（網頁 0.022 單位）。這裡的寬度是半寬，線的著色中間實、兩邊柔光，看得到的部分約是它的 0.42 倍；以前只給 0.6 倍的 0.022 單位當半寬，所以細到看不見。拉遠時最少留 1.3 像素 */ half = (r.Passed ? 0.86f : 0.5f) * 0.5f;
+				bool cov = CoverPaths.Count > 0 && CoverPaths.Contains(r.Path); float cvr = Math.Max(0.05f * W, pl / 24f * 0.6f);   // 路徑線的點每隔航線長度的 1/24 一個
 				for (int i = 0; i < n; i++)
 				{
 					float u = (i + 0.25f + r.Flow * fl) / n; u -= MathF.Floor(u);
-					Vector2 c = PathAt(r.Path, u); if (!Shown(c)) { continue; }
+					Vector2 c = PathAt(r.Path, u); if (!Shown(c) || (cov && CoverHit(c, cvr))) { continue; }
 					Line(Project(PathAt(r.Path, u - half / n), top), Project(PathAt(r.Path, u + half / n), top), rw, rc);
 				}
 				float lr = r.Length / 60f; int nt = Math.Max(1, (int)MathF.Floor(lr - 1e-4f));
@@ -622,10 +657,10 @@ internal sealed class SonarView : IDisposable
 			if (oldTargets.Length == 0) { device.SetRenderTarget(null); } else { device.SetRenderTargets(oldTargets); }
 			device.ScissorRectangle = oldScissor; device.BlendState = oldBlend; device.DepthStencilState = oldDepth; device.RasterizerState = oldRaster; device.SamplerStates[0] = oldS0 ?? SamplerState.LinearWrap; device.SamplerStates[1] = oldS1 ?? SamplerState.LinearWrap;
 		}
-		if (chunks.Count > 40)
+		if (chunks.Count > 160)
 		{
-			var old = new List<int>(); foreach (var p in chunks) { if (p.Value.Used < frame - 600) { old.Add(p.Key); } }
-			foreach (int k in old) { chunks[k].Buffer.Dispose(); chunks.Remove(k); }
+			var old = new List<(int, int)>(); foreach (var p in chunks) { if (p.Value.Used < frame - 600) { old.Add(p.Key); } }
+			foreach ((int, int) k in old) { chunks[k].Buffer.Dispose(); chunks.Remove(k); }
 		}
 	}
 

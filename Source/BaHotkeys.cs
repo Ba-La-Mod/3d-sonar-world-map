@@ -15,9 +15,9 @@ namespace Ba.SonarMap;
 // 掛不上（官方改了寫法等）就照預設鍵，大地圖照常。
 internal static class BaHotkeys
 {
-	private static KeySetting over, vanilla;
+	private static KeySetting home, vanilla;
 
-	internal static Keys Over => over != null ? (Keys)over.Value : BaMapSettings.OverKey;          // 看整張戰役
+	internal static Keys Home => home != null ? (Keys)home.Value : BaMapSettings.HomeKey;          // 回到自己的潛艇
 	internal static Keys Vanilla => vanilla != null ? (Keys)vanilla.Value : BaMapSettings.ToggleKey;   // 原版大地圖／立體聲納地圖互換
 
 	// 這一刻有沒有按下：正在打字、設定選單開著（可能正在設定這個鍵）時不算
@@ -28,20 +28,20 @@ internal static class BaHotkeys
 		try
 		{
 			ISettingsService service = PluginServiceProvider.GetService<ISettingsService>();
-			over = Add(service, "sonarmap3d.key.overview", BaMapSettings.OverKey, Text("大地圖：看整張戰役", "大地图：查看整个战役", "Campaign map: whole campaign", "Карта кампании: вся кампания"));
-			vanilla = Add(service, "sonarmap3d.key.vanilla", BaMapSettings.ToggleKey, Text("大地圖：原版／立體聲納互換", "大地图：原版／立体声纳互换", "Campaign map: vanilla / 3D sonar", "Карта кампании: обычная / 3D-сонар"));
+			home = Add(service, "sonarmap3d.key.home", BaMapSettings.HomeKey, () => Text("大地圖：回到潛艇", "大地图：回到潜艇", "Campaign map: center on submarine", "Карта кампании: к подлодке"));
+			vanilla = Add(service, "sonarmap3d.key.vanilla", BaMapSettings.ToggleKey, () => Text("大地圖：原版／立體聲納互換", "大地图：原版／立体声纳互换", "Campaign map: vanilla / 3D sonar", "Карта кампании: обычная / 3D-сонар"));
 			service.Load();
 		}
 		catch (Exception e)
 		{
-			over = vanilla = null;
-			BaLog.LogError("快捷鍵設定沒有掛上（照預設鍵 F7、F8）：" + e.Message);
+			home = vanilla = null;
+			BaLog.LogError("快捷鍵設定沒有掛上（照預設鍵 空白鍵、F8）：" + e.Message);
 		}
 	}
 
-	internal static void Forget() { over = vanilla = null; }
+	internal static void Forget() { home = vanilla = null; }
 
-	private static KeySetting Add(ISettingsService service, string id, Keys def, string label)
+	private static KeySetting Add(ISettingsService service, string id, Keys def, Func<string> label)
 	{
 		Identifier ident = id.ToIdentifier();
 		if (service.RegisteredSettings.FirstOrDefault(s => s.Identifier == ident) is KeySetting had) { return had; }   // 重新載入內容時不重複登記
@@ -58,10 +58,11 @@ internal static class BaHotkeys
 
 	private sealed class KeySetting : BaseSetting<int>
 	{
-		private readonly string label; private readonly ISettingsService service;
-		private GUIButton button; private bool capturing, clickedThisFrame;
+		// 說明文字每次要用的時候照「現在的遊戲語言」取（以前只在載入外掛時取一次：之後在設定裡換語言，這兩行還是舊語言）
+		private readonly Func<string> label; private readonly ISettingsService service;
+		private GUIButton button; private GUITextBlock labelBlock; private string shown; private bool capturing, clickedThisFrame;
 
-		internal KeySetting(Identifier identifier, Keys def, string label, ISettingsService service) : base(identifier, (int)def)
+		internal KeySetting(Identifier identifier, Keys def, Func<string> label, ISettingsService service) : base(identifier, (int)def)
 		{
 			this.label = label; this.service = service; SyncMode = SettingSyncMode.NoSync; ShowInUI = true;
 		}
@@ -93,8 +94,8 @@ internal static class BaHotkeys
 		public override void CreateUI()
 		{
 			MainUI = new GUIFrame(new RectTransform(new Vector2(1f, 0.07f), null), null);
-			LocalizedString text = label; RichString rich = text;
-			new GUITextBlock(new RectTransform(new Vector2(0.6f, 1f), MainUI.RectTransform), rich);
+			shown = label(); LocalizedString text = shown; RichString rich = text;
+			labelBlock = new GUITextBlock(new RectTransform(new Vector2(0.6f, 1f), MainUI.RectTransform), rich);
 			button = new GUIButton(new RectTransform(new Vector2(0.4f, 1f), MainUI.RectTransform, Anchor.TopRight, Pivot.TopRight), Name(PendingValue), Alignment.Center, "GUITextBoxNoIcon")
 			{
 				OnClicked = (btn, obj) =>
@@ -107,6 +108,7 @@ internal static class BaHotkeys
 			button.OnAddedToGUIUpdateList = c =>
 			{
 				if (!capturing) { button.Selected = false; button.Text = Name(PendingValue); }   // 重設、取消之後顯示回目前的鍵
+				string now = label(); if (now != shown && labelBlock != null) { shown = now; LocalizedString t2 = now; RichString r2 = t2; labelBlock.Text = r2; }   // 遊戲語言換了：說明文字跟著換
 			};
 			// 等玩家按鍵（照官方「控制」分頁的寫法）：Esc 取消；只收鍵盤的鍵
 			new GUICustomComponent(new RectTransform(Vector2.Zero, MainUI.RectTransform), null, (delta, c) =>

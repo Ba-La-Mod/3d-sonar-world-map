@@ -27,6 +27,7 @@ internal static partial class BaSonarMap
 	private static float yaw, pitch = 0.72f, waiting, pingTimer;   // 預設俯角照網頁 0.72
 	private static float rightMoved; private static bool rightDragged; private static int rightUpFrames; private static Vector2? midAnchor;   // 右鍵拖曳旋轉、中鍵拖曳縮放
 	// 鏡頭（照網頁）：zm＝滾輪目標（0.5～1.9；0.5＝最遠剛好到第一圈，照網頁），tableScale＝min(1,zm) 地圖在桌上的比例，push＝max(1,zm) 鏡頭往前推；camTarget＝鏡頭看的點（桌面單位）
+	private const float MapScale = 0.77f;   // 12-21 定案（照網頁）：平常桌上的地圖縮成 0.77 倍，一次多看三成（工作坊留言：繪圖範圍太小，找站點困難）
 	private static float zm = 1f, zt, tableScale = 1f, push = 1f; private static Vector2 camTarget, camTargetGoal; private static Location shownHere;
 	// 圓桌排法（照網頁）：站點的桌面位置、鏡頭焦點（桌面座標，可以拖到帶子外的空處）
 	private static SnakeLayout layout; private static readonly Dictionary<Location, Vector2> disp = new Dictionary<Location, Vector2>();
@@ -132,6 +133,7 @@ internal static partial class BaSonarMap
 		view?.Dispose(); view = null; map = null; ready = false;
 		try { BaReporter.Dispose(); } catch { }
 		try { BaLeaveButton.Dispose(); } catch { }
+		try { DisposeSelect(); } catch { }
 		BaHotkeys.Forget();
 		eyeIcon?.Dispose(); eyeIcon = null; eyeFailed = false;
 		zoneGlow?.Dispose(); zoneLine?.Dispose(); zoneGlow = zoneLine = null; zoneShown = -1; zoneAge = -1f;
@@ -156,6 +158,7 @@ internal static partial class BaSonarMap
 	// 開著地圖時連續約兩秒低於 36 張，就降一級；降了沒有比較順，代表不是地圖拖慢的，退回原本畫質並且不再嘗試
 	private static int intervals; private static long lastDraw; private static double intervalSum, before; private static bool settled;
 
+	// （12-21：「模組設置」的畫質選項和記住等級做過又收回；那一版在 備份_v5\畫質系統_已收回）
 	private static void Adapt()
 	{
 		if (settled) { return; }
@@ -331,7 +334,7 @@ internal static partial class BaSonarMap
 			Map m = __instance; Location here = campaign.GetCurrentDisplayLocation();
 			if (here == null) { return; }
 			Vector2 sub = SubPosition(here, out Vector2 indicator); subVanilla = sub; sub = SubOnTable(here, sub);
-			if (recenter && layout != null) { recenter = false; camFocus = sub; m.DrawOffset = -layout.ToMap(camFocus); ourMove = true; }   // 打開地圖時鏡頭置中在自己的潛艇
+			if (recenter && layout != null) { recenter = false; camFocus = sub; m.DrawOffset = -layout.ToMap(camFocus); ourMove = true; freeView = true; anchOn = false; glideT = -1f; }   // 打開地圖時鏡頭置中在自己的潛艇
 			if (hovering)
 			{
 				// 指標位置照官方公式用真座標重算
@@ -342,21 +345,19 @@ internal static partial class BaSonarMap
 				{
 					// 右鍵或中鍵按住拖曳＝旋轉（照網頁）；大地圖裡右鍵不關地圖，關地圖用 Esc
 					Vector2 s = PlayerInput.MouseSpeed; rightMoved += Math.Abs(s.X) + Math.Abs(s.Y); if (rightMoved > 6f) { rightDragged = true; }
-					yaw = MathHelper.WrapAngle(yaw - s.X * 0.007f); pitch = MathHelper.Clamp(pitch + s.Y * 0.005f, 0.28f, 1.45f);   // 照網頁的轉速和俯仰範圍
+					anchOn = false; yaw = MathHelper.WrapAngle(yaw - s.X * 0.007f); pitch = MathHelper.Clamp(pitch + s.Y * 0.005f, 0.28f, 1.45f);   // 照網頁的轉速和俯仰範圍
 					m.DrawOffset = offsetBefore;
 				}
 				else if (moved != Vector2.Zero && layout != null)
 				{
-					camFocus -= view.DragToMap(moved); Vector2 c0 = layout.Center; float rr = layout.R * SonarView.W;      // 照網頁：可以拖到帶子外，不超出戰役圓
-					float over = rr * 1.15f; if (Vector2.Distance(camFocus, c0) > over) { camFocus = c0 + Vector2.Normalize(camFocus - c0) * over; }   // 照網頁：拖過頭可以稍微超出，放手後彈回
-					m.DrawOffset = -layout.ToMap(camFocus); ourMove = true;
+					DragCamera(m, moved);
 				}
 			}
+			StepGlide(m, sub, deltaTime);
 			if (PlayerInput.ScrollWheelSpeed != 0 && GUI.MouseOn == mapContainer) { ZoomAt(zm * MathF.Exp(MathHelper.Clamp(PlayerInput.ScrollWheelSpeed, -120, 120) * 0.0016f), PlayerInput.MousePosition - mapContainer.Rect.Location.ToVector2()); }
 			if (PlayerInput.SecondaryMouseButtonHeld() || PlayerInput.MidButtonHeld()) { rightUpFrames = 0; rightUpAt = -1; } else if (rightDragged || rightMoved > 0f) { if (++rightUpFrames > 3) { rightDragged = false; rightMoved = 0f; rightUpAt = -1; } }
-			if (layout != null && !PlayerInput.PrimaryMouseButtonHeld()) { Vector2 c1 = layout.Center; float r1 = layout.R * SonarView.W, d1 = Vector2.Distance(camFocus, c1); if (d1 > r1) { Vector2 tgt = c1 + (camFocus - c1) / d1 * r1; camFocus = Vector2.Lerp(camFocus, tgt, 1f - MathF.Exp(-deltaTime * 8f)); m.DrawOffset = -layout.ToMap(camFocus); ourMove = true; } }   // 照網頁：超出戰役範圍時鏡頭平滑彈回
-			if (PlayerInput.PrimaryMouseButtonClicked() && GUI.IsMouseOn(mapContainer) && OverRect(mapContainer.Rect).Contains(PlayerInput.MousePosition)) { ToggleOver(m, sub); }
-			else if (BaHotkeys.Hit(BaHotkeys.Over)) { ToggleOver(m, sub); }   // 熱鍵（預設 F7）：跟左上角按鈕同一個動作
+			if (!PlayerInput.PrimaryMouseButtonHeld()) { PullBack(m, deltaTime); }   // 照網頁：超出活動範圍時鏡頭平滑彈回
+			if (BaHotkeys.Hit(BaHotkeys.Home)) { GoHome(); }   // 熱鍵（預設空白鍵）：鏡頭滑回自己的潛艇
 			BaReporter.UpdateButton(GUI.IsMouseOn(mapContainer), deltaTime);
 			if (GUI.MouseOn == mapContainer && PlayerInput.PrimaryMouseButtonClicked() && m.HighlightedLocation == null)
 			{
@@ -403,49 +404,76 @@ internal static partial class BaSonarMap
 		closeBlocked = block; return !block;
 	}
 
-	// ───── 看整張戰役（左上角按鈕）─────
-	private static bool over; private static double overHover = -9, overPress = -9; private static bool overWasHover;
+	// ───── 縮放與鏡頭 ─────
+	// 滾輪直通整張戰役（12-22，照網頁）：沒有另外的「看整張戰役」模式。滾輪往回滾的下限 zMin＝整張戰役剛好在桌面裡（左上角的捷徑按鈕 12-22拿掉）。
+	// 縮放一律以滑鼠指的那一點為準（12-22：拉近時總是往潛艇滑）：滾輪那一刻記下滑鼠的位置（anchPixel）和它指著地圖上的哪一點（anchMap），之後每張畫面都把地圖平移到那一點還在滑鼠底下（StepCamera）。
+	// 比的是站點圖示浮著的那一層高度（IconH），不是地面：玩家指的是圖示，比地面的話拉近時圖示會跑掉。
+	// 拉近時完全不往別處拉；只有往回滾拉遠時（freeView＝false）才把鏡頭收向戰役正中央（PullBack），所以滾到底一定看得到整張。
+	// 回到潛艇（熱鍵，預設空白鍵）：只置中、不動縮放和旋轉；1 秒滑過去（柔和起步、之後一路減速）。
+	private static float zMin = 0.5f, glideT = -1f, anchAge, farZoom = 0.5f; private static bool freeView = true, anchOn; private static Vector2 glideFrom, anchPixel, anchMap; private static SnakeLayout farFor;
+	private static float IconH => view.TopH + 0.1f * SonarView.W * view.PinScale;
+	private static void GoHome() { glideFrom = camFocus; glideT = 0f; freeView = true; anchOn = false; camTargetGoal = Vector2.Zero; }
+	private static void StepGlide(Map m, Vector2 sub, float dt)
+	{
+		zMin = Math.Min(0.5f, OverZoom() / MapScale); if (zm < zMin) { zm = zMin; }
+		if (layout == null || glideT < 0f) { return; }
+		glideT += dt; float u = Math.Min(1f, glideT / 1f), q = Math.Min(1f, u / 0.45f), e = (1f - MathF.Pow(1f - u, 2.4f)) * (q * q * (3f - 2f * q));   // 照網頁的滑行曲線
+		camFocus = Vector2.Lerp(glideFrom, sub, e); if (u >= 1f) { glideT = -1f; }
+		m.DrawOffset = -layout.ToMap(camFocus); ourMove = true;
+	}
+	// 鏡頭的活動範圍：平常是整個戰役圓；往回滾拉遠時範圍跟著縮，縮到最遠就是戰役正中央。超出時平滑收回來
+	// 玩家自己動手拖就照玩家的（12-22：判定太嚴苛，一拖就被校正回中心）：拖過之後不再往中央收，到下次往回滾為止。拖到戰役邊緣就停住：不出界、也不彈回（再放寬就直接出界了）
+	private static void DragCamera(Map m, Vector2 pixels)
+	{
+		glideT = -1f; anchOn = false; freeView = true; camFocus -= view.DragToMap(pixels);
+		Vector2 c = layout.Center; float cap = layout.R * SonarView.W; if (Vector2.Distance(camFocus, c) > cap) { camFocus = c + Vector2.Normalize(camFocus - c) * cap; }
+		m.DrawOffset = -layout.ToMap(camFocus); ourMove = true;
+	}
+	private static void PullBack(Map m, float dt)
+	{
+		if (layout == null || glideT >= 0f) { return; }
+		Vector2 c = layout.Center; float r = layout.R * SonarView.W, d = Vector2.Distance(camFocus, c);
+		if (!freeView) { float a = 1f / MapScale, b = 1f / (zMin * MapScale); r *= 1f - MathHelper.Clamp((1f / Math.Max(0.01f, tableScale) - a) / Math.Max(0.001f, b - a), 0f, 1f); }
+		if (d <= r + 0.01f) { return; }
+		Vector2 move = (c + (camFocus - c) * (r / d) - camFocus) * (1f - MathF.Exp(-dt * 8f));
+		camFocus += move; if (anchOn) { anchMap += move; }
+		m.DrawOffset = -layout.ToMap(camFocus); ourMove = true;
+	}
+	private static void Anchor(Vector2 mouse)
+	{
+		float h = IconH; anchPixel = mouse; anchMap = view.Unproject(mouse, h); anchAge = 0f; anchOn = true;
+		Vector2 p = anchMap - view.Focus; float far = p.Length();
+		if (far > view.Radius) { anchMap = view.Focus + p * (view.Radius / far); anchPixel = view.Project(anchMap, h); }   // 指到桌面外：用桌緣上同方向的那一點
+	}
+	// 這一張畫面的鏡頭（照網頁）：滾輪後 0.8 秒內跟得快，其他時候慢慢跟；拉回原本大小時鏡頭回到桌面中心
+	private static void StepCamera(Map m, int width, int height, float delta)
+	{
+		zt -= delta; float kq = zt > 0f ? 1f - MathF.Exp(-delta * 9f) : 1f - MathF.Exp(-delta * 3f);
+		if (zm <= 1.001f) { camTargetGoal = Vector2.Zero; }
+		float sGoal = Math.Min(1f, zm) * MapScale, pGoal = Math.Max(1f, zm);   // 平常桌上的地圖是 0.77 倍（照網頁）；滾到最遠（zMin）剛好是整張戰役
+		if (!ready) { tableScale = sGoal; push = pGoal; camTarget = camTargetGoal; }
+		tableScale += (sGoal - tableScale) * kq; push += (pGoal - push) * kq; camTarget += (camTargetGoal - camTarget) * kq;
+		if (!camSynced || m.DrawOffset != lastOffset) { camFocus = layout != null ? layout.ToTable(-m.DrawOffset) : -m.DrawOffset; lastOffset = m.DrawOffset; camSynced = true; anchOn = false; glideT = -1f; freeView = true; }   // 官方自己移動鏡頭時（打開地圖、抵達、DLC 傳送門選單選了目的地）跟著換
+		view.SetView(width, height, camFocus, tableScale, push, camTarget, yaw, pitch);
+		if (!anchOn) { return; }
+		camFocus += anchMap - view.Unproject(anchPixel, IconH);                // 滑鼠指的那一點留在滑鼠底下
+		m.DrawOffset = OwnClamp(m, layout != null ? -layout.ToMap(camFocus) : -camFocus); lastOffset = m.DrawOffset;
+		view.SetView(width, height, camFocus, tableScale, push, camTarget, yaw, pitch);
+		anchAge += delta;
+		if (anchAge > 3f || (Math.Abs(sGoal - tableScale) < 1e-4f && Math.Abs(pGoal - push) < 1e-3f && Vector2.DistanceSquared(camTargetGoal, camTarget) < 1e-7f)) { anchOn = false; }
+	}
 	private static float OverZoom()
 	{
-		if (layout == null || map == null) { return zm; }
+		if (layout == null || map == null) { return 0.5f * MapScale; }
+		if (farFor == layout) { return farZoom; }                              // 站點排法沒變就不用重算
 		float far = 1f; Vector2 c = layout.Center; foreach (Location l in map.Locations) { far = Math.Max(far, Vector2.Distance(D(l), c)); }
-		return MathHelper.Clamp(9.2f * SonarView.W / far, 0.05f, 1f);
+		farFor = layout; farZoom = MathHelper.Clamp(9.2f * SonarView.W / far, 0.05f, 1f); return farZoom;
 	}
-	private static Rectangle OverRect(Rectangle rect) { float u = GUI.Scale; int s = (int)(40f * u); return new Rectangle(rect.X + (int)(16f * u), rect.Y + (int)(16f * u), s, s); }
-	private static void ToggleOver(Map m, Vector2 sub)
-	{
-		over = !over; overPress = Timing.TotalTime; zt = 0.8f;
-		if (layout != null) { camFocus = over ? layout.Center : sub; m.DrawOffset = -layout.ToMap(camFocus); ourMove = true; }
-	}
-	private static void DrawOverButton(SpriteBatch sb, Map m, Rectangle rect, float ui)
-	{
-		Rectangle r = OverRect(rect); bool hover = r.Contains(PlayerInput.MousePosition), press = hover && PlayerInput.PrimaryMouseButtonHeld();
-		if (hover && !overWasHover) { overHover = Timing.TotalTime; }
-		overWasHover = hover;
-		BaLeaveButton.MakeTextures(sb.GraphicsDevice);
-		BaLeaveButton.Key(sb, r, BaLeaveButton.Line, BaLeaveButton.Hi, hover, press, overHover, overPress, false, ui);
-		if (press) { r.Offset(0, (int)(3f * ui)); }
-		Color ink = over ? new Color(232, 204, 140) : hover ? Color.White : BaLeaveButton.Hi; float w = Math.Max(1.5f, 2f * ui);
-		var c = new Vector2(r.Center.X, r.Center.Y); float a = 9.5f * ui, b = 4.5f * ui;
-		foreach (var (sx, sy) in new[] { (-1f, -1f), (1f, -1f), (-1f, 1f), (1f, 1f) })      // 四個角框＋中間一點：整張地圖
-		{
-			Vector2 k = c + new Vector2(sx * a, sy * a);
-			GUI.DrawLine(sb, k, k - new Vector2(sx * b, 0f), ink, 0f, w); GUI.DrawLine(sb, k, k - new Vector2(0f, sy * b), ink, 0f, w);
-		}
-		GUI.DrawLine(sb, c - new Vector2(1.6f * ui, 0f), c + new Vector2(1.6f * ui, 0f), ink, 0f, 3.2f * ui);
-		if (hover)
-		{
-			string lang = GameSettings.CurrentConfig.Language.Value.ToString();
-			string tip = lang.Contains("Traditional") ? "看整張戰役" : lang.Contains("Simplified") ? "查看整个战役" : lang.Contains("Russian") ? "Вся кампания" : "Whole campaign";
-			m.tooltip = (r, RichString.Rich(tip), false);
-		}
-	}
-
 	private static void ZoomAt(float v, Vector2 mouse)
 	{
 		if (view == null) { return; }
-		if (over) { over = false; v = Math.Max(v, 0.5f); }                 // 用滾輪就離開「看整張戰役」
-		float old = Math.Max(1f, zm); zm = MathHelper.Clamp(v, 0.5f, 1.9f); zt = 0.8f; float now = Math.Max(1f, zm);
+		Anchor(mouse); glideT = -1f; freeView = v > zm;                        // 拉近：滑鼠指哪裡就看哪裡；往回滾才把鏡頭收向戰役正中央
+		float old = Math.Max(1f, zm); zm = MathHelper.Clamp(v, zMin, 1.9f); zt = 0.8f; float now = Math.Max(1f, zm);
 		if (now <= 1.001f) { camTargetGoal = Vector2.Zero; return; }
 		Vector2 p = view.TablePoint(mouse); camTargetGoal = p + (camTargetGoal - p) * (old / now);
 		if (camTargetGoal.Length() > 0.9f) { camTargetGoal *= 0.9f / camTargetGoal.Length(); }
@@ -524,7 +552,7 @@ internal static partial class BaSonarMap
 	}
 
 	// ───── 戰爭迷霧（照網頁）─────
-	// 每個看得到的站點（照原版規則）是一個視野來源：去過的站周圍 10 單位全開、到 15 淡完（＝聲納範圍；12-21 使用者要原本 5／7.5 的兩倍，相鄰站 5／10）；
+	// 每個看得到的站點（照原版規則）是一個視野來源：去過的站周圍 10 單位全開、到 15 淡完（＝聲納範圍；12-21要原本 5／7.5 的兩倍，相鄰站 5／10）；
 	// 相鄰但沒去過的站 2.5 全開、到 5 淡完。貼圖 G＝該打開的視野（fogTarget）、B＝已經打開的（fogBase）。
 	// 新的區域像即時戰略遊戲那樣由聲納掃出來：到站後第一次打開地圖，等開機演出跑完發一次主動聲納，
 	// 聲納波推到、或順時針掃描線掃過的地方才打開（著色器），站點圖示也是那一刻才出現（這裡用同一條公式算）。
@@ -676,14 +704,7 @@ internal static partial class BaSonarMap
 		if (pingTimer <= 0f || selected != lastSelected) { pingTimer = 9f; view.PingAge = 0f; view.PingOrigin = subPosition; }   // 玩家的聲納：定時打一次，選了目的地也打一次
 		lastSelected = selected;
 
-		// 鏡頭（照網頁）：滾輪後 0.8 秒內跟得快，其他時候慢慢跟；拉回原本大小時鏡頭回到中心
-		zt -= delta; float kq = zt > 0f ? 1f - MathF.Exp(-delta * 9f) : 1f - MathF.Exp(-delta * 3f);
-		if (zm <= 1.001f || over) { camTargetGoal = Vector2.Zero; }
-		if (!ready) { tableScale = Math.Min(1f, zm); push = Math.Max(1f, zm); camTarget = camTargetGoal; }
-		float zEff = over ? OverZoom() : zm;                               // 看整張戰役：整張戰役縮進桌面（照網頁 OV）
-		tableScale += (Math.Min(1f, zEff) - tableScale) * kq; push += (Math.Max(1f, zEff) - push) * kq; camTarget += (camTargetGoal - camTarget) * kq;
-		if (!camSynced || m.DrawOffset != lastOffset) { camFocus = layout != null ? layout.ToTable(-m.DrawOffset) : -m.DrawOffset; lastOffset = m.DrawOffset; camSynced = true; }   // 官方自己移動鏡頭時（打開地圖、抵達）跟著換
-		view.SetView(rect.Width, rect.Height, camFocus, tableScale, push, camTarget, yaw, pitch);
+		StepCamera(m, rect.Width, rect.Height, delta);
 		if (neighboursOf != here || neighbourCount != here.Connections.Count)
 		{
 			neighboursOf = here; neighbourCount = here.Connections.Count; neighbours.Clear();
@@ -700,9 +721,9 @@ internal static partial class BaSonarMap
 			if (m.endLocations.Contains(l) && l != m.endLocations[0]) { continue; }
 			bool near = neighbours.Contains(l), cur = l == here; marks.TryGetValue(l, out Mark mk);
 			// 顏色照網頁：所在＝淡青白、相鄰＝金、去過＝青綠、沒去過＝橘；有標記的照標記色
-			Color color = mk != null ? (mk.Kind == 2 ? MissionColor : mk.Kind == 3 ? EventColor : AttackColor) : cur ? CurColor : l.Visited ? SeenColor : near ? NearColor : UnseenColor;   // 去過的站就是綠的（就算現在能回去），只是比較亮
-			// 任務／事件只在「現在能去的站點」（和所在站、遭襲、滑鼠指到的站）顯示完整字牌，其他是極簡標記
-			bool full = mk != null && (mk.Kind == 4 || near || cur || m.HighlightedLocation == l);
+			Color color = mk != null ? (mk.Kind == 2 ? mk.Tint : mk.Kind == 3 ? EventColor : AttackColor) : cur ? CurColor : l.Visited ? SeenColor : near ? NearColor : UnseenColor;   // 去過的站就是綠的（就算現在能回去），只是比較亮
+			// 任務／事件只在「現在能去的站點」（和所在站、遭襲、滑鼠指到的站、故事任務指派的站）顯示完整字牌，其他是極簡標記
+			bool full = mk != null && (mk.Kind == 4 || mk.Story || near || cur || m.HighlightedLocation == l);
 			stations.Add(new SonarView.Station { Pos = lp, Color = color, Kind = mk?.Kind ?? 0, On = near || cur, Dim = near || cur ? 0.82f : l.Visited ? 0.5f : 0.26f, Minimal = mk != null && !full, Pop = FogPopScale(l) });
 			if (Vector2.DistanceSquared(lp, camFocus) < view.Radius * view.Radius) { seeA = Math.Min(seeA, l.MapPosition.X); seeB = Math.Max(seeB, l.MapPosition.X); }
 			if (mk != null && full)
@@ -753,7 +774,7 @@ internal static partial class BaSonarMap
 				(float)PerlinNoise.CalculatePerlin(t * 0.1f % 255, t * 0.1f % 255, 0) - 0.5f,
 				(float)PerlinNoise.CalculatePerlin(t * 0.2f % 255, t * 0.2f % 255, 0.5f) - 0.5f) * 10.0f;
 			Swap(__instance, rect, OwnClamp(__instance, __instance.DrawOffset) + noise, lines: true);
-			drawing = true;
+			FindNews(__instance); drawing = true;
 		}
 		catch (Exception e) { Fail(e); }
 	}
@@ -802,8 +823,8 @@ internal static partial class BaSonarMap
 		if (!drawing || view?.Hud == null || view.Hud.IsDisposed || view.Hud.Width != rect.Width) { return true; }
 		float ui = GUI.Scale; int ticker = GUI.IntScale(40f); mapRect = rect;
 		spriteBatch.End(); spriteBatch.Begin(SpriteSortMode.Deferred, samplerState: GUI.SamplerState, rasterizerState: GameMain.ScissorTestEnable);
+		try { DrawSelect(spriteBatch); } catch { }                           // 選取目的地的框：在站點圖示上面、字牌下面
 		DrawMarks(spriteBatch, __instance, rect, ui);                       // 字牌、滑鼠航線：畫在底部介面下面（跟網頁一樣）
-		DrawOverButton(spriteBatch, __instance, rect, ui);
 		// 遊戲預設的混色不是預乘透明度，這張圖是，所以單獨用自己的混色貼
 		spriteBatch.End(); spriteBatch.Begin(SpriteSortMode.Deferred, SonarView.blend, GUI.SamplerState, null, GameMain.ScissorTestEnable);
 		spriteBatch.Draw(view.Hud, new Rectangle(rect.X, rect.Bottom - view.Hud.Height, rect.Width, view.Hud.Height), Color.White);

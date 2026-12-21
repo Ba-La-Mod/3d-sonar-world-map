@@ -28,7 +28,7 @@ internal static class BaLeaveButton
 	internal static void Dispose()
 	{
 		foreach (Texture2D t in new[] { tri, wedge, ring, disc, band, round, rim }) { t?.Dispose(); }
-		tri = wedge = ring = disc = band = round = rim = null;
+		tri = wedge = ring = disc = band = round = rim = null; fitFor = null; fitTip = null; fitText = null;
 	}
 
 	// 大地圖的掃描角度也用同一條公式，兩邊轉到的位置一致
@@ -74,32 +74,62 @@ internal static class BaLeaveButton
 	}
 	// 官方有些字型（英文等語言的 SubHeading）畫的時候會自動轉成大寫，但量寬度時不會：先自己轉好再量、再畫，寬度才對得上
 	internal static string Caps(GUIFont f, string s) => f != null && f.ForceUpperCase && s != null ? s.ToUpper() : s;
-	private static string fitText; private static float fitU; private static int fitWant;   // 文字或縮放有變才重算寬度
+	private static string fitText, fitShow; private static RichString fitTip; private static GUIButton fitFor; private static float fitU; private static int fitWant;   // 文字或縮放有變才重算；fitShow＝要顯示的字（照原版截好的）
+	// 最後一道保證（照原版的做法）：要畫之前量一次，比框裡放得下的寬度長就截短加「...」。不管前面寬度怎麼算，字都不會超出框
+	private static string clipIn, clipOut; private static float clipAvail, clipScale;
+	private static string Clip(GUIFont f, string s, float scale, float avail)
+	{
+		if (s == clipIn && avail == clipAvail && scale == clipScale) { return clipOut; }
+		clipIn = s; clipAvail = avail; clipScale = scale; clipOut = s;
+		if (string.IsNullOrEmpty(s) || f.MeasureString(s).X * scale <= avail) { return s; }
+		string core = s.EndsWith("...", StringComparison.Ordinal) ? s.Substring(0, s.Length - 3) : s;
+		while (core.Length > 1 && f.MeasureString(core + "...").X * scale > avail) { core = core.Substring(0, core.Length - 1); }
+		return clipOut = core.TrimEnd() + "...";
+	}
 
-	// 寬度跟著文字：原版把太長的字截成「…」，遇到就先放寬一格讓原版給完整的字，再收回剛好的寬度
-	private static void Fit(GUIButton b, float u)
+	// 顯示的字照原版：原版的框固定 450 寬，字放不下就截成「...」，滑鼠移上去看全名。
+	// 我們的字比原版大，所以框的寬度跟著「原版會顯示的那串字」走；哪些站名被截、截在哪裡，都跟原版一樣。
+	// 原版每一格照「按鈕現在的寬度」截字，所以按鈕不能比原版窄（不然拿到的字比原版短）；比原版寬時自己再照 450 截一次。
+	// 回傳 false＝按鈕比原版窄、拿到的字被截得比原版短：這一格先調回原版寬度、不畫，下一格就拿得到原版的字
+	private static bool Fit(GUIButton b, float u)
 	{
 		GUIFont font = b.Font; string text = b.Text?.Value ?? "";
-		int h = (int)(37.5f * u);
+		int h = (int)(37.5f * u), wv = (int)(450f * GUI.xScale * (GUI.IsUltrawide ? 3f : 1f));   // 原版的框寬（CampaignMode.CreateEndRoundButton）
+		Point now = b.RectTransform.NonScaledSize; bool cut = text.EndsWith("...", StringComparison.Ordinal);
+		if (!ReferenceEquals(b, fitFor)) { fitFor = b; fitText = null; fitTip = null; }   // 每回合是新的按鈕：重算一次（提示要補在新按鈕上）
+		if (cut && now.X < wv - 1) { fitText = null; b.RectTransform.NonScaledSize = new Point(wv, h); return false; }
 		if (text != fitText || u != fitU)
 		{
 			var (tf, ts) = TextFont(u);
-			int want0 = (int)(69f * u + tf.MeasureString(Caps(tf, text)).X * ts + 21f * u);
-			// 照原版截字的算法（「...」寬＋逐字寬＋5）再多留 5%，原版就不會再截字，寬度不會來回跳
-			float need = font.MeasureString("...").X + 5f + 4f * u; foreach (char ch in text) { need += font.MeasureString(ch.ToString()).X; }
-			want0 = Math.Max(want0, (int)(need * 1.05f));
-			if (text.EndsWith("...", StringComparison.Ordinal)) { want0 = (int)(450f * GUI.xScale); }
-			fitText = text; fitU = u; fitWant = want0;
+			string core = cut ? text.Substring(0, text.Length - 3) : text, lim = ToolBox.LimitString(core, font, wv - 5).Value, show;
+			if (lim != core) { show = lim; }                                   // 原版在 450 寬會截：用原版截出來的那串
+			else if (!cut) { show = text; }                                    // 原版放得下：完整的字
+			else if (now.X > wv + 1 && fitShow != null && fitShow.EndsWith("...", StringComparison.Ordinal) && core.StartsWith(fitShow.Substring(0, fitShow.Length - 3), StringComparison.Ordinal)) { show = fitShow; }   // 按鈕比原版寬一點點時，同一個站名拿到的字會多一兩個：維持原本那串，寬度不來回跳
+			else { show = text; }                                              // 按鈕剛好是原版寬度時拿到的，就是原版的字
+			int want0 = (int)(69f * u + tf.MeasureString(Caps(tf, show)).X * ts + 21f * u);
+			if (show.EndsWith("...", StringComparison.Ordinal)) { want0 = Math.Max(want0, wv); }
+			else
+			{
+				// 照原版截字的算法（「...」寬＋逐字寬＋5）再多留 5%，原版就不會把完整的字截掉，寬度不會來回跳
+				float need = font.MeasureString("...").X + 5f + 4f * u; foreach (char ch in text) { need += font.MeasureString(ch.ToString()).X; }
+				want0 = Math.Max(want0, (int)(need * 1.05f));
+			}
+			fitText = text; fitU = u; fitWant = want0; fitShow = show;
+			// 原版只有在「它自己截了字」時才把全名放進滑鼠提示；我們的按鈕比較寬、原版沒截但我們照 450 截了的時候，自己補上（警告時提示是警告文字，不動）
+			if (fitTip != null && ReferenceEquals(b.ToolTip, fitTip)) { b.ToolTip = null; }   // 上一次自己補的提示，換字了就收掉
+			fitTip = null;
+			if (!cut && show != text && !(b.Color.R > b.Color.G + 40)) { fitTip = text; b.ToolTip = fitTip; }
 		}
 		int want = fitWant;
-		Point now = b.RectTransform.NonScaledSize;
 		if (Math.Abs(now.X - want) > 1 || now.Y != h) { b.RectTransform.NonScaledSize = new Point(want, h); }
+		return true;
 	}
 
 	private static void DrawMain(SpriteBatch sb, GUIButton b)
 	{
 		if (!b.Visible) { return; }
-		float u = U; Fit(b, u); MakeTextures(sb.GraphicsDevice);
+		float u = U; if (!Fit(b, u)) { return; }
+		MakeTextures(sb.GraphicsDevice);
 		double now = Timing.TotalTime;
 		Rectangle r0 = b.Rect;
 		bool warn = b.Color.R > b.Color.G + 40;                 // 原版遇到打撈目標還沒放進潛艇時把按鈕染紅
@@ -120,7 +150,7 @@ internal static class BaLeaveButton
 		// 站點標籤那種小三角
 		sb.Draw(tri, new Vector2(r.X + 48f * u, r.Center.Y), null, line, 0f, new Vector2(0f, 8f), 12f * u / 16f, SpriteEffects.None, 0f);
 		// 文字（原版的字）
-		var (font, fs) = TextFont(u); string text = Caps(font, b.Text?.Value ?? ""); Vector2 size = font.MeasureString(text) * fs;
+		var (font, fs) = TextFont(u); string text = Clip(font, Caps(font, fitShow ?? b.Text?.Value ?? ""), fs, r.Width - 81f * u); Vector2 size = font.MeasureString(text) * fs;   // 81＝左邊 69＋右邊最少留 12（平常右邊留 21，所以平常不會截到）
 		font.DrawString(sb, text, new Vector2(r.X + 69f * u, r.Center.Y - size.Y * 0.5f), hover ? Color.White : hi, 0f, Vector2.Zero, fs, SpriteEffects.None, 0f);
 
 		// 枝條底線：從左邊小圈出發，貫穿出發鍵和準備確認，下面掛航線刻度，刻度緩緩往右流動
