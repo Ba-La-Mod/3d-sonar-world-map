@@ -72,6 +72,8 @@ internal static class BaLeaveButton
 		GUIFont f = lang.Contains("chinese") || lang.Contains("japanese") || lang.Contains("korean") ? GUIStyle.LargeFont : GUIStyle.SubHeadingFont;
 		return (f, f.Size > 0 ? 20.25f * u / f.Size : 1f);
 	}
+	// 官方有些字型（英文等語言的 SubHeading）畫的時候會自動轉成大寫，但量寬度時不會：先自己轉好再量、再畫，寬度才對得上
+	internal static string Caps(GUIFont f, string s) => f != null && f.ForceUpperCase && s != null ? s.ToUpper() : s;
 	private static string fitText; private static float fitU; private static int fitWant;   // 文字或縮放有變才重算寬度
 
 	// 寬度跟著文字：原版把太長的字截成「…」，遇到就先放寬一格讓原版給完整的字，再收回剛好的寬度
@@ -82,7 +84,7 @@ internal static class BaLeaveButton
 		if (text != fitText || u != fitU)
 		{
 			var (tf, ts) = TextFont(u);
-			int want0 = (int)(69f * u + tf.MeasureString(text).X * ts + 21f * u);
+			int want0 = (int)(69f * u + tf.MeasureString(Caps(tf, text)).X * ts + 21f * u);
 			// 照原版截字的算法（「...」寬＋逐字寬＋5）再多留 5%，原版就不會再截字，寬度不會來回跳
 			float need = font.MeasureString("...").X + 5f + 4f * u; foreach (char ch in text) { need += font.MeasureString(ch.ToString()).X; }
 			want0 = Math.Max(want0, (int)(need * 1.05f));
@@ -118,7 +120,7 @@ internal static class BaLeaveButton
 		// 站點標籤那種小三角
 		sb.Draw(tri, new Vector2(r.X + 48f * u, r.Center.Y), null, line, 0f, new Vector2(0f, 8f), 12f * u / 16f, SpriteEffects.None, 0f);
 		// 文字（原版的字）
-		var (font, fs) = TextFont(u); string text = b.Text?.Value ?? ""; Vector2 size = font.MeasureString(text) * fs;
+		var (font, fs) = TextFont(u); string text = Caps(font, b.Text?.Value ?? ""); Vector2 size = font.MeasureString(text) * fs;
 		font.DrawString(sb, text, new Vector2(r.X + 69f * u, r.Center.Y - size.Y * 0.5f), hover ? Color.White : hi, 0f, Vector2.Zero, fs, SpriteEffects.None, 0f);
 
 		// 枝條底線：從左邊小圈出發，貫穿出發鍵和準備確認，下面掛航線刻度，刻度緩緩往右流動

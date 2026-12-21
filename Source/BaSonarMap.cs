@@ -1018,7 +1018,7 @@ internal static partial class BaSonarMap
 				foreach (GUIComponent c in frame.Children) { if (c is GUIImage && c.Visible) { newsHidden.Add(c); c.Visible = false; } }
 			}
 			float ui = GUI.Scale; Rectangle rect = container.Rect; float middle = rect.Center.Y;
-			string title = newsTitle ??= TextManager.Get("breakingnews").Value; const float titleScale = 0.99f, textScale = 0.95f;
+			string title = newsTitle ??= BaLeaveButton.Caps(GUIStyle.SubHeadingFont, TextManager.Get("breakingnews").Value);   /* 先轉成畫出來的大小寫再量寬度（英文會自動變大寫） */ const float titleScale = 0.99f, textScale = 0.95f;
 			Vector2 size = GUIStyle.SubHeadingFont.MeasureString(title) * titleScale; float x = mapRect.X + 46f * ui, shift = 0f;
 			if (BaReporter.Ready) { shift = (BaReporter.Button + 6f) * ui; x = mapRect.X + BaReporter.Left * ui + shift; }
 			if (BaReporter.HasEmblem && BaReporter.Faction?.Prefab is FactionPrefab side && (side.IconSmall ?? side.Icon) is Sprite emblem)      // 哪一派的新聞

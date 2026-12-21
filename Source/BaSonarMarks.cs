@@ -298,7 +298,23 @@ internal static partial class BaSonarMap
 				pos = mapRectAt + view.Project(SonarView.PathAt(path, f), view.TopH) + off * grow;
 			}
 		}
-		Vector2 real = view.Unproject(pos - mapRectAt, view.TopH); float v = view.EdgeAt(real) * view.BornAt(real); if (v <= 0f) { return; }
+		Vector2 real = view.Unproject(pos - mapRectAt, view.TopH);
+		if (curConn != null && travels.Count > 0)                              // 讓道（照網頁，使用者定案）：陣營潛艇靠近時，圖示往航線側邊移開到剛好不重疊，離開就回到航線上；看不到的潛艇不推，免得洩漏位置
+		{
+			float zs2 = Math.Max(0.5f, view.Zoom), unit = SonarView.W / Math.Max(0.05f, view.Zoom), wv = 0f;   // unit＝網頁 1 單位在桌面座標是多少
+			foreach (TravelItem t in travels)
+			{
+				if (t.Vis < 0.05f) { continue; }
+				float d = Vector2.Distance(real, t.Pos) / unit, r0 = 1.0f * zs2, r1 = 1.6f * zs2;
+				if (d < r1) { float q = Math.Min(1f, (r1 - d) / (r1 - r0)); wv = Math.Max(wv, q * q * (3f - 2f * q)); }
+			}
+			if (wv > 0f)
+			{
+				Vector2[] route = PathOf(curConn); Vector2 dir = route[^1] - route[0];
+				if (dir.LengthSquared() > 1e-6f) { dir.Normalize(); real += new Vector2(-dir.Y, dir.X) * ((0.46f * (grow / 1.25f) + 0.28f) * zs2 * wv * unit); pos = mapRectAt + view.Project(real, view.TopH); }
+			}
+		}
+		float v = view.EdgeAt(real) * view.BornAt(real); if (v <= 0f) { return; }
 		float k = view.PixelsPerMap(real, view.TopH) * view.PinScale / map.zoom;
 		float far = MathHelper.Clamp(view.Zoom / 0.5f, 0.9f, 1f);              // 看整張戰役（比滾輪最遠的 0.5 還遠）時，航線上的圖示再縮小，最多到九成；正常縮放不變（照網頁 far，使用者定案）
 		s.Draw(sb, pos, c * v, rot, scale * k * grow * far, fx, depth);
@@ -395,7 +411,7 @@ internal static partial class BaSonarMap
 		if (labelText.TryGetValue(mk.Code, out var r)) { return r; }
 		bool tc = lang.Contains("traditional"), sc = lang.Contains("simplified"), ru = lang.Contains("russian");   // 俄文用語照遊戲官方俄文版（任務＝Миссия）
 		string w = mk.Kind == 2 ? (tc ? "任務" : sc ? "任务" : ru ? "Миссия" : "Mission") : mk.Kind == 3 ? (tc || sc ? "事件" : ru ? "Событие" : "Event") : (tc ? "遭襲" : sc ? "遇袭" : ru ? "Нападение" : "Attacked");
-		string t = w + " [" + mk.Code + "]"; labelFont ??= GUIStyle.SubHeadingFont;
+		labelFont ??= GUIStyle.SubHeadingFont; string t = BaLeaveButton.Caps(labelFont, w + " [" + mk.Code + "]");   // 先轉成畫出來的大小寫再量寬度（英文會自動變大寫，字會超出底牌）
 		r = (t, labelFont.MeasureString(t).X / Math.Max(1f, labelFont.Size)); labelText[mk.Code] = r; return r;
 	}
 
@@ -496,7 +512,7 @@ internal static partial class BaSonarMap
 			Location dest = RouteTo(t, at, dashPts); float o = Math.Min(1f, t.Vis / 0.6f);
 			Dashed(sb, dashPts, t.Col, o, ui); { Vector2 dr = RealPos(dest); o *= FogVisAt(dr) * view.EdgeAt(dr); }   // 目的地的提示只看目的地自己看不看得到（以前是乘上整條航線的能見度：中途穿過迷霧，目的地明明看得到，圈卻淡到不見）
 			Vector2 D = at + view.Project(RealPos(dest), view.TopH); Color rc = Color.Lerp(t.Col, Color.White, 0.35f);   // 提亮一點：陣營色壓在同色系的地形上太不明顯
-			for (int i = 0; i < 32; i++) { float a0 = i * MathHelper.TwoPi / 32f, a1 = (i + 1) * MathHelper.TwoPi / 32f; GUI.DrawLine(sb, D + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * 13f * ui, D + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * 13f * ui, rc * (0.9f * o), 0f, 2f * ui); }   // 一圈固定不動的圈：波紋淡掉的瞬間也看得到目的地在哪
+			// 12-21：不畫固定不動的實心圈（使用者：跟紅色潛艇的不一致、太顯眼）；紅色潛艇的目的地也用同一組波紋
 			for (int n = 0; n < 2; n++)                                       // 目的地：兩道錯開半拍、往外擴散邊擴散邊淡掉的波紋（照網頁）
 			{
 				float ph = (time * 0.7f + n * 0.5f) % 1f, r = (13f + 24f * ph) * ui, f = 1f - ph;
@@ -524,8 +540,8 @@ internal static partial class BaSonarMap
 			{
 				for (int n = 0; n < 2; n++)
 				{
-					float pq = (time * 0.7f + n * 0.5f) % 1f, rr = (4f + 24f * pq) * ui, f = (1f - pq) * (1f - pq);
-					foreach (var (w, al) in new[] { (4f, 0.12f), (1.6f, 0.9f) }) { for (int i = 0; i < 32; i++) { float a0 = i * MathHelper.TwoPi / 32f, a1 = (i + 1) * MathHelper.TwoPi / 32f; GUI.DrawLine(sb, ti + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * rr, ti + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * rr, col * (al * o * f), 0f, w * ui); } }
+					float pq = (time * 0.7f + n * 0.5f) % 1f, rr = (13f + 24f * pq) * ui, f = 1f - pq;   // 跟陣營潛艇的目的地同一組波紋（大小、粗細、淡出都一樣），只是紅色
+					foreach (var (w, al) in new[] { (5f, 0.18f), (2.2f, 0.95f) }) { for (int i = 0; i < 32; i++) { float a0 = i * MathHelper.TwoPi / 32f, a1 = (i + 1) * MathHelper.TwoPi / 32f; GUI.DrawLine(sb, ti + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * rr, ti + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * rr, col * (al * o * f), 0f, w * ui); } }
 				}
 			}
 			if (hover) { RouteTo(t, at, dashPts); Dashed(sb, dashPts, col, o, ui); if (!tipSet && Vector2.Distance(mouse, S) < 26f * ui) { m.tooltip = (new Rectangle(mouse.ToPoint(), new Point(30)), RichString.Rich(MissionTip(t.Ms)), false); tipSet = true; } }
