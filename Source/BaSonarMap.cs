@@ -122,15 +122,17 @@ internal static partial class BaSonarMap
 		harmony.Patch(AccessTools.Method(typeof(Map), "DrawNotifications"), M(nameof(NewsPrefix)));
 		harmony.Patch(AccessTools.PropertySetter(typeof(CampaignMode), "ShowCampaignUI"), M(nameof(ShowUIPrefix)), M(nameof(ClosedPostfix)));
 		try { AttachMarks(harmony); } catch (Exception e) { BaLog.LogError("站點標記維持原版圖示：" + e.Message); }   // 接不上只少字牌和圖示染色，大地圖照常
+		try { AttachPeek(harmony); } catch (Exception e) { BaLog.LogError("遠處的站照原版不能點：" + e.Message); }
 		try { BaLeaveButton.Attach(harmony); } catch (Exception e) { BaLog.LogError("離開按鈕維持原版：" + e.Message); }   // 按鈕接不上只退回原版按鈕，大地圖照常   // 哨站上方的離開按鈕與準備確認換成大地圖風格
 	}
 
 	internal static void Uninstall()
 	{
 		Restore(); ShowOriginalNews();
+		try { EndPeek(GameMain.GameSession?.Campaign); } catch { }          // 正在看遠處的站：面板先還給原版
 		harmony?.UnpatchSelf(); harmony = null;
 		try { if (radCmd != null) { DebugConsole.Commands.Remove(radCmd); radCmd = null; } } catch { }
-		view?.Dispose(); view = null; map = null; ready = false;
+		view?.Dispose(); view = null; map = null; ready = false; peek = null; peekUI = null; peekReady = false;
 		try { BaReporter.Dispose(); } catch { }
 		try { BaLeaveButton.Dispose(); } catch { }
 		try { DisposeSelect(); } catch { }
@@ -138,7 +140,7 @@ internal static partial class BaSonarMap
 		eyeIcon?.Dispose(); eyeIcon = null; eyeFailed = false;
 		zoneGlow?.Dispose(); zoneLine?.Dispose(); zoneGlow = zoneLine = null; zoneShown = -1; zoneAge = -1f;
 		radField?.Dispose(); radField = null; layout = null; disp.Clear();
-		plate?.Dispose(); tri?.Dispose(); plate = tri = null; labels.Clear(); travels.Clear(); paths.Clear(); marks.Clear(); marksFor = null;
+		plate?.Dispose(); tri?.Dispose(); plate = tri = null; labels.Clear(); travels.Clear(); paths.Clear(); marks.Clear(); newsLit.Clear(); newsClock = -1; marksFor = null; DisposeIcons(); gateNames.Clear(); gateV = 0f; gateClock = -1; gateFor = null;
 	}
 
 	// 戰役介面關掉的那一刻（不是每格檢查）：放掉畫布
@@ -149,6 +151,7 @@ internal static partial class BaSonarMap
 		if (closeBlocked) { closeBlocked = false; return; }
 		if (!value) { recenter = true; }   // 關掉地圖：下次打開鏡頭從潛艇開始
 		if (!value) { rightDragged = false; rightMoved = 0f; rightUpAt = -1; midAnchor = null; }
+		if (!value && peek != null) { try { EndPeek(GameMain.GameSession?.Campaign); } catch (Exception e) { PeekFail(e); } }
 		if (value || view == null) { return; }
 		ready = false; drawnSinceRender = true; intervals = 0; lastDraw = 0;
 		try { view.ReleaseTargets(); } catch (Exception e) { Fail(e); }
@@ -195,7 +198,7 @@ internal static partial class BaSonarMap
 		}
 		else
 		{
-			Restore(); ShowOriginalNews(); drawing = false; ready = false; failed = true; updating = hovering = false;
+			try { EndPeek(GameMain.GameSession?.Campaign); } catch { } Restore(); ShowOriginalNews(); drawing = false; ready = false; failed = true; updating = hovering = false;
 			try { view?.ReleaseTargets(); } catch { }
 			BaLog.Note("大地圖：已切到原版，切回的鍵：" + BaHotkeys.Vanilla);
 		}
@@ -231,8 +234,7 @@ internal static partial class BaSonarMap
 					savedSegments.Add((s, s[0], s[1]));
 					for (int i = 0; i < 2; i++)
 					{
-						Vector2 straight = a + ab * MathHelper.Clamp(Vector2.Dot(s[i] - a, ab) / length, 0f, 1f);
-						s[i] = ToMapSpace(layout != null ? layout.ToTable(straight) : straight, top, rect, viewOffset, zoom);   // 航線上的官方圖示：照桌面位置（線本身改由 3D 虛線畫，圖示再貼回彎曲航線）
+						s[i] = ToMapSpace(SonarView.PathAt(PathOf(c), MathHelper.Clamp(Vector2.Dot(s[i] - a, ab) / length, 0f, 1f)), top, rect, viewOffset, zoom);   // 航線上的官方圖示：照桌面位置（線本身改由 3D 虛線畫）
 					}
 				}
 			}
@@ -271,7 +273,7 @@ internal static partial class BaSonarMap
 		double now = Timing.TotalTime; bool opened = now - lastIdleUpdate > 1.0; lastIdleUpdate = now;
 		bool touched = PlayerInput.MouseSpeed != Vector2.Zero || PlayerInput.ScrollWheelSpeed != 0 || PlayerInput.PrimaryMouseButtonHeld() || PlayerInput.SecondaryMouseButtonHeld()
 			|| PlayerInput.MidButtonHeld() || PlayerInput.GetKeyboardState.GetPressedKeys().Length > 0;
-		bool busy = (m.SelectedLocation != null && m.SelectedLocation != here) || m.mapAnimQueue.Count > 0 || (spin <= 0f && m.HighlightedLocation != null);
+		bool busy = peek != null || (m.SelectedLocation != null && m.SelectedLocation != here) || m.mapAnimQueue.Count > 0 || (spin <= 0f && m.HighlightedLocation != null);
 		if (opened || touched || busy) { idle = 0f; spin = 0f; return; }
 		idle += delta;
 		if (idle < IdleSeconds) { return; }
@@ -359,11 +361,13 @@ internal static partial class BaSonarMap
 			if (!PlayerInput.PrimaryMouseButtonHeld()) { PullBack(m, deltaTime); }   // 照網頁：超出活動範圍時鏡頭平滑彈回
 			if (BaHotkeys.Hit(BaHotkeys.Home)) { GoHome(); }   // 熱鍵（預設空白鍵）：鏡頭滑回自己的潛艇
 			BaReporter.UpdateButton(GUI.IsMouseOn(mapContainer), deltaTime);
+			bool poked = false;
 			if (GUI.MouseOn == mapContainer && PlayerInput.PrimaryMouseButtonClicked() && m.HighlightedLocation == null)
 			{
 				Vector2 at = PlayerInput.MousePosition - new Vector2(mapContainer.Rect.X + BaReporter.Left * GUI.Scale, mapContainer.Rect.Bottom - GUI.IntScale(40f) - BaReporter.Size * GUI.Scale);
-				if (at.X >= 0f && at.Y >= 0f && at.X <= BaReporter.Size * GUI.Scale && at.Y <= BaReporter.Size * GUI.Scale) { BaReporter.Poke(); }
+				if (at.X >= 0f && at.Y >= 0f && at.X <= BaReporter.Size * GUI.Scale && at.Y <= BaReporter.Size * GUI.Scale) { BaReporter.Poke(); poked = true; }
 			}
+			StepPeek(campaign, m, here, mapContainer, poked);
 			m.DrawOffset = OwnClamp(m, m.DrawOffset); if (ourMove) { lastOffset = m.DrawOffset; ourMove = false; }
 			IdleSpin(m, here, deltaTime);
 			waiting += deltaTime;
@@ -532,9 +536,11 @@ internal static partial class BaSonarMap
 			float f = MathHelper.Clamp((x + 1200f) / step, 0f, n - 1.001f); int i = (int)f;
 			return MathHelper.Lerp(indexTable[i], indexTable[i + 1], f - i);
 		};
-		layout = new SnakeLayout(m.Width, m.Height, SonarView.W); disp.Clear(); camSynced = false;
+		var number = new Dictionary<Location, int>(); foreach (Location l in m.Locations) { number[l] = number.Count; }
+		layout = new SnakeLayout(m.Width, m.Height, SonarView.W, number.Keys.Select(l => l.MapPosition).ToArray(), m.Connections.Where(c => number.ContainsKey(c.Locations[0]) && number.ContainsKey(c.Locations[1])).Select(c => (number[c.Locations[0]], number[c.Locations[1]])).ToArray());
+		disp.Clear(); camSynced = false;
 		var fieldStations = new List<(Vector2, float, int)>();
-		foreach (Location l in m.Locations) { Vector2 d = layout.ToTable(l.MapPosition); disp[l] = d; fieldStations.Add((d, l.MapPosition.X, Math.Clamp((int)(l.MapPosition.X / (m.Width / 6f)), 0, 4))); }
+		foreach (var (l, i) in number) { Vector2 d = layout.Placed(i); disp[l] = d; fieldStations.Add((d, l.MapPosition.X, Math.Clamp((int)(l.MapPosition.X / (m.Width / 6f)), 0, 4))); }
 		layout.BuildFields(fieldStations);
 		view.MapHeight = layout.Size; view.TableSize = layout.Size; view.TableUnits = layout.Units; view.RadWidth = m.Width; view.ZoneAt = layout.ZoneAt;
 		radField?.Dispose(); radField = new Texture2D(GameMain.Instance.GraphicsDevice, SnakeLayout.Grid, SnakeLayout.Grid, false, SurfaceFormat.HalfVector4);   // R＝戰役進度、G＝該打開的視野、B＝已經打開的視野
@@ -712,24 +718,26 @@ internal static partial class BaSonarMap
 		}
 		shownHere = here;
 		Collect(m, campaign, here, selected);
-		stations.Clear(); labels.Clear();
+		stations.Clear(); labels.Clear(); bool iconMade = false; EnsureNewsTextures(GameMain.Instance.GraphicsDevice);
 		float reach = view.Radius * 1.75f, K = view.PinScale, seeA = float.MaxValue, seeB = float.MinValue;
 		foreach (Location l in m.Locations)
 		{
 			Vector2 lp = D(l); if (Vector2.DistanceSquared(lp, camFocus) > reach * reach) { continue; }
 			if (!Vis(l)) { continue; }
+			if (!iconMade) { iconMade = EnsureFactionIcon(GameMain.Instance.GraphicsDevice, l.Faction?.Prefab); }
 			if (m.endLocations.Contains(l) && l != m.endLocations[0]) { continue; }
 			bool near = neighbours.Contains(l), cur = l == here; marks.TryGetValue(l, out Mark mk);
 			// 顏色照網頁：所在＝淡青白、相鄰＝金、去過＝青綠、沒去過＝橘；有標記的照標記色
 			Color color = mk != null ? (mk.Kind == 2 ? mk.Tint : mk.Kind == 3 ? EventColor : AttackColor) : cur ? CurColor : l.Visited ? SeenColor : near ? NearColor : UnseenColor;   // 去過的站就是綠的（就算現在能回去），只是比較亮
 			// 任務／事件只在「現在能去的站點」（和所在站、遭襲、滑鼠指到的站、故事任務指派的站）顯示完整字牌，其他是極簡標記
-			bool full = mk != null && (mk.Kind == 4 || mk.Story || near || cur || m.HighlightedLocation == l);
+			bool full = mk != null && (mk.Kind == 4 || mk.Story || near || cur || m.HighlightedLocation == l || peek == l);
 			stations.Add(new SonarView.Station { Pos = lp, Color = color, Kind = mk?.Kind ?? 0, On = near || cur, Dim = near || cur ? 0.82f : l.Visited ? 0.5f : 0.26f, Minimal = mk != null && !full, Pop = FogPopScale(l) });
 			if (Vector2.DistanceSquared(lp, camFocus) < view.Radius * view.Radius) { seeA = Math.Min(seeA, l.MapPosition.X); seeB = Math.Max(seeB, l.MapPosition.X); }
-			if (mk != null && full)
+			float lit = full ? 1f : mk != null ? NewsAmount(l) : 0f;                  // 新聞演到它、講到它時，極簡標記的字牌也展開
+			if (mk != null && lit > 0.01f)
 			{
 				float bn = view.BornAt(lp), e2 = 1f - (1f - bn) * (1f - bn), zz = 0.35f + 0.65f * e2 + 0.12f * MathF.Sin(MathHelper.Pi * bn);
-				labels.Add(new LabelItem { L = l, M = mk, Pos = lp, V = view.EdgeAt(lp) * bn, Units = (cur ? 1.5f : 1.25f) * zz * K });
+				labels.Add(new LabelItem { L = l, M = mk, Pos = lp, V = view.EdgeAt(lp) * bn * lit * (1f - gateV), Units = (cur ? 1.5f : 1.25f) * zz * K * NewsPose(l).scale });
 			}
 		}
 		// 船頭照航線方向（照網頁）：選了目的地＝對著那條航線的起步方向；在航道關卡＝對著這條航道；都沒有＝維持上一次的方向
@@ -823,6 +831,7 @@ internal static partial class BaSonarMap
 		if (!drawing || view?.Hud == null || view.Hud.IsDisposed || view.Hud.Width != rect.Width) { return true; }
 		float ui = GUI.Scale; int ticker = GUI.IntScale(40f); mapRect = rect;
 		spriteBatch.End(); spriteBatch.Begin(SpriteSortMode.Deferred, samplerState: GUI.SamplerState, rasterizerState: GameMain.ScissorTestEnable);
+		try { DrawPeek(spriteBatch); } catch { }                             // 正在看的遠處的站
 		try { DrawSelect(spriteBatch); } catch { }                           // 選取目的地的框：在站點圖示上面、字牌下面
 		DrawMarks(spriteBatch, __instance, rect, ui);                       // 字牌、滑鼠航線：畫在底部介面下面（跟網頁一樣）
 		// 遊戲預設的混色不是預乘透明度，這張圖是，所以單獨用自己的混色貼
@@ -989,23 +998,7 @@ internal static partial class BaSonarMap
 	// 原圖自帶黑色陰影：偏暗的地方變透明，只留亮的圖案，再染成去過站點的顏色（跟方位儀同色系、不發光）
 	private static Texture2D TintEye(GraphicsDevice device, Sprite s)
 	{
-		Rectangle src = s.SourceRect; var d = new Color[src.Width * src.Height];
-		if (s.Texture.Format == SurfaceFormat.Color) { s.Texture.GetData(0, src, d, 0, d.Length); }
-		else
-		{
-			// 遊戲預設會壓縮貼圖（DXT5），這種格式不能直接讀成顏色：先用顯示卡畫到一張普通畫布上再讀。外面那批還沒送出（Deferred），另開一批不會互相干擾
-			RenderTargetBinding[] old = device.GetRenderTargets(); Rectangle scissor = device.ScissorRectangle;
-			using var copy = new RenderTarget2D(device, src.Width, src.Height, false, SurfaceFormat.Color, DepthFormat.None);
-			using var batch = new SpriteBatch(device);
-			try
-			{
-				device.SetRenderTarget(copy); device.Clear(Color.Transparent);
-				batch.Begin(SpriteSortMode.Immediate, BlendState.Opaque, SamplerState.PointClamp, DepthStencilState.None, RasterizerState.CullNone);
-				batch.Draw(s.Texture, new Rectangle(0, 0, src.Width, src.Height), src, Color.White); batch.End();
-			}
-			finally { if (old.Length == 0) { device.SetRenderTarget(null); } else { device.SetRenderTargets(old); } device.ScissorRectangle = scissor; }
-			copy.GetData(d);
-		}
+		Rectangle src = s.SourceRect; Color[] d = ReadSprite(device, s);
 		var tint = new Vector3(147f, 200f, 191f) / 255f;
 		for (int i = 0; i < d.Length; i++)
 		{

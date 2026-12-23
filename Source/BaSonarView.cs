@@ -468,6 +468,8 @@ internal sealed class SonarView : IDisposable
 	}
 
 	// 啟動波（從桌面中心往外）到了才出現；桌緣淡出（網頁 (9.7-r)/.8）；航線、刻度用的「到了沒」
+	// 比一個像素還細的線：著色器最少畫兩像素左右，所以改用變淡來表示細（跟網頁的反鋸齒一樣），拉遠時一整片站點才不會變成一堆粗圈
+	private float Fine(Vector2 p, float height, float wide) { float x = wide * PixelsPerMap(p, height); return x / (x + 1.8f); }
 	internal float BornAt(Vector2 p) => MathHelper.Clamp((BootAge - 0.55f - Vector2.Distance(p, Focus) / Radius / 0.95f - 0.1f) / 0.35f, 0f, 1f);
 	internal float EdgeAt(Vector2 p) => MathHelper.Clamp((0.97f - Vector2.Distance(p, Focus) / Radius) / 0.08f, 0f, 1f);
 	private bool Shown(Vector2 p) { float r = Vector2.Distance(p, Focus) / Radius; return r < 0.96f && BootAge - 0.55f - r / 0.95f > 0f; }
@@ -597,7 +599,7 @@ internal sealed class SonarView : IDisposable
 				Color rc = r.Passed ? Al(new Color(128, 206, 175), 0.8f) : r.On ? Al(new Color(232, 204, 140), 0.92f) : Al(new Color(147, 167, 163), 0.36f), tc = Al(new Color(232, 204, 140), 0.95f);
 				float fl = r.On && !r.Passed ? t * 0.6f % 1f : 0f; float pl = 0f; for (int pk = 1; pk < r.Path.Length; pk++) { pl += Vector2.Distance(r.Path[pk - 1], r.Path[pk]); }
 				int n = Math.Clamp((int)MathF.Round(pl / (0.34f * W)), 4, 160);   // 虛線每一段一樣長（照網頁 0.17 單位、間隔一樣長），不再有的長有的短
-				float rw = Math.Max(0.06f * W * px, 3.2f * ui),   /* 粗細照網頁原本的樣子：每種航線一樣粗（網頁 0.022 單位）。這裡的寬度是半寬，線的著色中間實、兩邊柔光，看得到的部分約是它的 0.42 倍；以前只給 0.6 倍的 0.022 單位當半寬，所以細到看不見。拉遠時最少留 1.3 像素 */ half = (r.Passed ? 0.86f : 0.5f) * 0.5f;
+				float rw = Math.Max(0.06f * W * px, (r.Passed ? 4.6f : 3.2f) * ui),   /* 粗細照網頁原本的樣子：每種航線一樣粗（網頁 0.022 單位）。這裡的寬度是半寬，線的著色中間實、兩邊柔光，看得到的部分約是它的 0.42 倍；以前只給 0.6 倍的 0.022 單位當半寬，所以細到看不見。拉遠時最少留 1.3 像素 */ half = (r.Passed ? 1.04f : 0.5f) * 0.5f;
 				bool cov = CoverPaths.Count > 0 && CoverPaths.Contains(r.Path); float cvr = Math.Max(0.05f * W, pl / 24f * 0.6f);   // 路徑線的點每隔航線長度的 1/24 一個
 				for (int i = 0; i < n; i++)
 				{
@@ -625,7 +627,7 @@ internal sealed class SonarView : IDisposable
 				if (st.Kind >= 2 && !st.Minimal) { Ring(st.Pos, g, 1.32f * w * (1f + st.Pop), c, st.Kind); Glow(st.Pos, g, 0.225f * w, Al(st.Color, v * (st.Kind == 4 ? 0.7f + 0.3f * MathF.Sin(t * 7f) : 1f))); }
 				else if (st.Kind >= 2) { Ring(st.Pos, g, 1.32f * w * (1f + st.Pop), Al(st.Color, v * 0.42f), 8); Glow(st.Pos, g, 0.225f * w, Al(st.Color, v * 0.5f)); }   // 極簡標記：不動的細圈＋小光點
 				else if (st.On) { Ring(st.Pos, g, 1.32f * w * (1f + st.Pop), c, 1); Glow(st.Pos, g, 0.31f * w, Al(st.Color, v * 0.82f)); }                        // 所在站、現在能去的站：有擴散圈
-				else { Ring(st.Pos, g, 1.32f * w * (1f + st.Pop), Al(st.Color, v * dim), 8); Glow(st.Pos, g, 0.31f * w, Al(st.Color, v * dim)); }                 // 其他站點：不動的細圈
+				else { Ring(st.Pos, g, 1.32f * w * (1f + st.Pop), Al(st.Color, v * dim * Fine(st.Pos, g, 0.018f * w)), 8); Glow(st.Pos, g, 0.31f * w, Al(st.Color, v * dim)); }   // 其他站點：不動的細圈
 			}
 			Flush("Ring");
 			foreach (Station st in stations)                                   // 立柱：跟腳下圈圈同色，啟動時從地面長上去
@@ -634,7 +636,7 @@ internal sealed class SonarView : IDisposable
 				float g = GroundAt(st.Pos) + 1f; Color c = st.Color;
 				float dim = st.Dim > 0f ? st.Dim : st.On ? 0.82f : 0.42f;
 				c.A = (byte)((st.Kind >= 2 ? a * bn * (st.Minimal ? 0.4f : 0.9f) : MathHelper.Clamp(a * dim * bn * (st.On ? 1.5f : 1.1f), 0f, 1f)) * 255f);
-				Line(Project(st.Pos, g), Project(st.Pos, MathHelper.Lerp(g, top - 12f * K, bn)), 4.9f * ui, c, 1f, 1f);
+				Line(Project(st.Pos, g), Project(st.Pos, MathHelper.Lerp(g, top - 12f * K, bn)), st.On || (st.Kind >= 2 && !st.Minimal) ? 4.9f * ui : MathHelper.Clamp(0.0606f * w * PixelsPerMap(st.Pos, top), 1.6f * ui, 4.9f * ui), c, 1f, 1f);   /* 粗細照網頁（直徑 .026 單位），拉遠會跟著變細；所在站、現在能去的站、展開的任務站維持原本的粗細 */
 			}
 			Flush("Line");
 
