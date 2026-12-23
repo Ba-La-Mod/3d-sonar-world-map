@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PluginInfos notsyncedinmultiplayer="true">
   <MainAssemblyInfo assemblypath="%ModDir%/bin/SonarMap3D.dll" platforms="Windows" targets="Client" />
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/Linux/SonarMap3D.dll" platforms="Linux" targets="Client" />
 </PluginInfos>
