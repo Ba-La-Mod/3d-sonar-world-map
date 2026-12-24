@@ -132,6 +132,12 @@ internal static partial class BaSonarMap
 
 	private static bool RouteShown(Map m, LocationConnection c) => Vis(c.Locations[0]) && Vis(c.Locations[1]);
 
+	private static SonarView.Route RouteOf(LocationConnection c, Location here, float length)
+	{
+		Location a = c.Locations[0], b = c.Locations[1]; Vector2[] path = PathOf(c);
+		return new SonarView.Route { Path = path, On = a == here || b == here, Passed = c.Passed, Flow = a == here ? 1 : b == here ? -1 : 0, Length = length, CutA = RouteCut(a, path, false), CutB = RouteCut(b, path, true) };
+	}
+
 	private static void Collect(Map m, CampaignMode campaign, Location here, Location selected)
 	{
 		UpdateMarks(m, here);
@@ -143,10 +149,8 @@ internal static partial class BaSonarMap
 		view.Routes2.Clear();
 		foreach (LocationConnection c in m.Connections)
 		{
-			Location a = c.Locations[0], b = c.Locations[1];
 			if (!RouteShown(m, c)) { continue; }                                // 兩端的站點都看得到才畫（照網頁）
-			bool on = a == here || b == here;
-			view.Routes2.Add(new SonarView.Route { Path = PathOf(c), On = on, Passed = c.Passed, Flow = a == here ? 1 : b == here ? -1 : 0, Length = c.Length });
+			view.Routes2.Add(RouteOf(c, here, c.Length));
 		}
 		// 桌外提示：衝著玩家來的潛艇在桌面外時，桌緣亮一小段、掛名牌（原版是在螢幕左右兩側放圖示）。玩家自己的哨站不掛：滾輪拉遠就看得到，一直掛在角落只是干擾
 		rimHints.Clear(); EnsureShortcutPatch(); StepGate(GatePanel() != null, Timing.TotalTime);
@@ -208,6 +212,12 @@ internal static partial class BaSonarMap
 		try { IconDrawCore(s, sb, pos, c, rot, scale, fx, depth); }
 		catch (Exception e) { if (!markErrLogged) { markErrLogged = true; Ba.MainMenu.BaLog.LogError("大地圖圖示出錯（照原版畫這個圖示）：" + e); } s.Draw(sb, pos, c, rot, scale, fx, depth); }   // 出錯不讓遊戲當機：只記一次，這個圖示照原版畫
 	}
+	// 站點圖示的大小（網頁單位）：所在站 1.5，其他一律 1.25（不再因為現在去不了就縮小）；開機長出來、剛被掃到、滑鼠指到時會變
+	private static float IconUnits(Location l, float bn)
+	{
+		float e2 = 1f - (1f - bn) * (1f - bn), zz = 0.35f + 0.65f * e2 + 0.12f * MathF.Sin(MathHelper.Pi * bn);
+		return (l == shownHere ? 1.5f : 1.25f) * (1f + FogPopScale(l)) * zz * view.PinScale * (l == map.HighlightedLocation ? 1.2f : 1f);
+	}
 	private static void IconDrawCore(Sprite s, ISpriteBatch sb, Vector2 pos, Color c, float rot, float scale, SpriteEffects fx, float? depth)
 	{
 		if (!drawing || view == null || map == null) { s.Draw(sb, pos, c, rot, scale, fx, depth); return; }
@@ -221,10 +231,10 @@ internal static partial class BaSonarMap
 			float bn = view.BornAt(real), a = view.EdgeAt(real); iconLast = null;
 			if (a * bn <= 0f) { iconHidden = l; return; }
 			bool cur = l == shownHere, on = neighbours.Contains(l) && !cur;
-			float e2 = 1f - (1f - bn) * (1f - bn), zz = 0.35f + 0.65f * e2 + 0.12f * MathF.Sin(MathHelper.Pi * bn), K = view.PinScale;
+			float e2 = 1f - (1f - bn) * (1f - bn), K = view.PinScale;
 			bool hot = on || cur, been = l.Visited;
-			float pop = FogPopScale(l), pa = FogPopAlpha(l);                        // 剛被聲納掃到：由大縮到正常大小、淡入
-			float units = (cur ? 1.5f : 1.25f) * (1f + pop) * zz * K * (l == map.HighlightedLocation ? 1.2f : 1f),   /* 所在站 1.5，其他一律 1.25（不再因為現在去不了就縮小） */ h = view.TopH + (0.1f + 0.9f * (1f - e2)) * SonarView.W * K;
+			float pa = FogPopAlpha(l);                                               // 剛被聲納掃到：由大縮到正常大小、淡入
+			float units = IconUnits(l, bn), h = view.TopH + (0.1f + 0.9f * (1f - e2)) * SonarView.W * K;
 			var (grow, tilt, dye) = NewsPose(l);                                    // 新聞的光撞上圖示：脹大、輕輕歪一下、變成標記的顏色
 			Vector2 p = mapRectAt + view.Project(real, h); float px = units * SonarView.W * view.PixelsPerMap(real, view.TopH) * grow;
 			Color own = OwnColor(l), tint = !cur && !been ? (on ? Color.White : new Color(220, 230, 227)) : cur && own == PlainColor ? new Color(159, 240, 212) : own;
@@ -618,6 +628,14 @@ internal static partial class BaSonarMap
 		foreach (LocationConnection c in a.Connections) { if ((c.Locations[0] == a ? c.Locations[1] : c.Locations[0]) == b) { return PathOf(c); } }
 		return null;
 	}
+	private static readonly List<bool> dashGap = new List<bool>();       // 這一點跟前一點之間不連：中間是站點圖示
+	private static void DashLeg(List<Vector2> pts, Vector2 rectAt, Location a, Location b, float from, float h)   // a 往 b 的一段：兩頭停在圖示外緣；from ≥ 0＝從半路開始（潛艇現在的位置）
+	{
+		Vector2[] route = PathBetween(a, b); float t0 = from, t1 = 1f;
+		if (route != null) { bool rev = Vector2.DistanceSquared(route[0], D(a)) > Vector2.DistanceSquared(route[^1], D(a)); if (from < 0f) { t0 = RouteCut(a, route, rev); } t1 = 1f - RouteCut(b, route, !rev); }
+		t0 = Math.Max(0f, t0); t1 = Math.Max(t0, t1);
+		for (int j = from < 0f ? 0 : 1; j <= 24; j++) { DashAdd(pts, rectAt, Along(a, b, t0 + (t1 - t0) * j / 24f), h, route); dashGap.Add(j == 0); }   // 每段取 24 點（照網頁），貼著航線原本的位置
+	}
 	private static void DashAdd(List<Vector2> pts, Vector2 rectAt, Vector2 table, float h, Vector2[] route = null)
 	{
 		pts.Add(rectAt + view.Project(table, h)); float v = FogVisAt(table) * view.EdgeAt(table), vv = dashVis.Count > 0 ? Math.Min(v, dashVis[dashVis.Count - 1]) : 1f; dashVis.Add(vv);
@@ -632,6 +650,7 @@ internal static partial class BaSonarMap
 			Color c = col * (al * o); float run = off - period;              // 虛線從潛艇往目的地流動
 			for (int i = 0; i + 1 < pts.Count; i++)
 			{
+				if (dashGap.Count == pts.Count && dashGap[i + 1]) { continue; }
 				Vector2 a = pts[i], b = pts[i + 1]; float l = Vector2.Distance(a, b); if (l < 1e-3f) { continue; }
 				float s = run; Vector2 d = (b - a) / l; float sv = dashVis.Count == pts.Count ? Math.Min(dashVis[i], dashVis[i + 1]) : 1f; Color cs = c * sv;
 				while (s < l) { float s0 = Math.Max(0f, s), s1 = Math.Min(l, s + dash); if (s1 > s0 && sv > 0.02f) { GUI.DrawLine(sb, a + d * s0, a + d * s1, cs, 0f, k * ui); } s += period; }
@@ -643,17 +662,15 @@ internal static partial class BaSonarMap
 	// 剩下的航線：潛艇現在位置 → 這一段的終點 → 原版多段任務剩下的每一站（PathToDestination）
 	private static Location RouteTo(TravelItem t, Vector2 rectAt, List<Vector2> pts)
 	{
-		float h = view.TopH; pts.Clear(); dashVis.Clear(); pts.Add(rectAt + view.Project(t.Pos, h)); dashVis.Add(1f);
-		Vector2[] here = PathBetween(t.From, t.To);
-		for (int j = 1; j <= 24; j++) { DashAdd(pts, rectAt, Along(t.From, t.To, t.U + (1f - t.U) * j / 24f), h, here); }   // 每段取 24 點（照網頁），貼著航線原本的位置
+		float h = view.TopH; pts.Clear(); dashVis.Clear(); dashGap.Clear(); pts.Add(rectAt + view.Project(t.Pos, h)); dashVis.Add(1f); dashGap.Add(false);
+		DashLeg(pts, rectAt, t.From, t.To, t.U, h);
 		Location last = t.To; var path = t.Ms.PathToDestination;
 		if (!path.IsDefault && path.Length >= 2)
 		{
 			int idx = path.IndexOf(t.To);
 			for (int k = Math.Max(0, idx); idx >= 0 && k + 1 < path.Length; k++)
 			{
-				Vector2[] seg = PathBetween(path[k], path[k + 1]);
-				for (int j = 1; j <= 24; j++) { DashAdd(pts, rectAt, Along(path[k], path[k + 1], j / 24f), h, seg); }
+				DashLeg(pts, rectAt, path[k], path[k + 1], -1f, h);
 				last = path[k + 1];
 			}
 		}

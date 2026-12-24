@@ -9,9 +9,9 @@ namespace Ba.SonarMap;
 internal sealed class SonarView : IDisposable
 {
 	// 站點：Kind 0 一般（On＝所在或相鄰，比較亮）、2 任務、3 事件、4 遭襲
-	internal struct Station { internal Vector2 Pos; internal Color Color; internal int Kind; internal bool On; internal float Dim; internal bool Minimal; internal float Pop; }   // Dim＝亮度（0＝照 On 的預設）；Minimal＝任務／事件的極簡標記
+	internal struct Station { internal Vector2 Pos; internal Color Color; internal int Kind; internal bool On; internal float Dim; internal bool Minimal; internal float Pop, Foot; }   // Dim＝亮度（0＝照 On 的預設）；Minimal＝任務／事件的極簡標記；Foot＝立柱頂端的高度（停在圖示下緣；0＝預設）
 	// 航線：Path 至少兩點（地圖座標，由 A 往 B）；On＝跟所在站點相連；Flow 1＝往 B 流、-1＝往 A 流；Length＝官方距離（刻度用）
-	internal struct Route { internal Vector2[] Path; internal bool On, Passed; internal int Flow; internal float Length; }   // Passed＝走過的航線
+	internal struct Route { internal Vector2[] Path; internal bool On, Passed; internal int Flow; internal float Length, CutA, CutB; }   // Passed＝走過的航線；CutA、CutB＝兩端被站點圖示蓋住的比例，不畫（航線停在圖示外緣，不伸進圖示裡）
 	// 移動中的派系潛艇：Vis＝出現程度（桌緣、啟動波）
 	internal struct Traveler { internal Vector2 Pos, Heading; internal Color Color; internal bool Attack, Flash; internal float Vis; }   // Attack＝衝著玩家來的（紅）；Flash＝官方任務圖示設了 pulsate（會閃）
 	internal readonly List<Route> Routes2 = new List<Route>();
@@ -596,7 +596,7 @@ internal sealed class SonarView : IDisposable
 			foreach (Route r in Routes2)
 			{
 				// 照網頁：走過的路＝綠色實線、現在能走＝金色流動、其他＝灰色細虛線；粗細照畫面像素定，拉遠也不會細到看不見
-				Color rc = r.Passed ? Al(new Color(128, 206, 175), 0.8f) : r.On ? Al(new Color(232, 204, 140), 0.92f) : Al(new Color(147, 167, 163), 0.36f), tc = Al(new Color(232, 204, 140), 0.95f);
+				Color rc = r.Passed ? Al(new Color(128, 206, 175), 0.8f) : r.On ? Al(new Color(232, 204, 140), 0.92f) : Al(new Color(147, 167, 163), 0.42f), tc = Al(new Color(232, 204, 140), 0.95f);
 				float fl = r.On && !r.Passed ? t * 0.6f % 1f : 0f; float pl = 0f; for (int pk = 1; pk < r.Path.Length; pk++) { pl += Vector2.Distance(r.Path[pk - 1], r.Path[pk]); }
 				int n = Math.Clamp((int)MathF.Round(pl / (0.34f * W)), 4, 160);   // 虛線每一段一樣長（照網頁 0.17 單位、間隔一樣長），不再有的長有的短
 				float rw = Math.Max(0.06f * W * px, (r.Passed ? 4.6f : 3.2f) * ui),   /* 粗細照網頁原本的樣子：每種航線一樣粗（網頁 0.022 單位）。這裡的寬度是半寬，線的著色中間實、兩邊柔光，看得到的部分約是它的 0.42 倍；以前只給 0.6 倍的 0.022 單位當半寬，所以細到看不見。拉遠時最少留 1.3 像素 */ half = (r.Passed ? 1.04f : 0.5f) * 0.5f;
@@ -604,13 +604,15 @@ internal sealed class SonarView : IDisposable
 				for (int i = 0; i < n; i++)
 				{
 					float u = (i + 0.25f + r.Flow * fl) / n; u -= MathF.Floor(u);
-					Vector2 c = PathAt(r.Path, u); if (!Shown(c) || (cov && CoverHit(c, cvr))) { continue; }
-					Line(Project(PathAt(r.Path, u - half / n), top), Project(PathAt(r.Path, u + half / n), top), rw, rc);
+					float ua = Math.Max(r.CutA, u - half / n), ub = Math.Min(1f - r.CutB, u + half / n);
+					if (ub <= ua || (!r.On && !r.Passed && ub - ua < 0.7f * half / n)) { continue; }   // 整段在圖示裡，或灰線切剩一小點：不畫
+					Vector2 c = PathAt(r.Path, (ua + ub) * 0.5f); if (!Shown(c) || (cov && CoverHit(c, cvr))) { continue; }
+					Line(Project(PathAt(r.Path, ua), top), Project(PathAt(r.Path, ub), top), rw, rc);
 				}
 				float lr = r.Length / 60f; int nt = Math.Max(1, (int)MathF.Floor(lr - 1e-4f));
 				for (int k = 0; r.On && k < nt && lr > 0f; k++)       // 里程刻度只畫在現在能走的航線上
 				{
-					float u = Math.Min(0.999f, (k + 1) / lr); Vector2 c = PathAt(r.Path, u); if (!Shown(c)) { continue; }
+					float u = Math.Min(0.999f, (k + 1) / lr); if (u < r.CutA || u > 1f - r.CutB) { continue; } Vector2 c = PathAt(r.Path, u); if (!Shown(c)) { continue; }
 					Vector2 d = PathAt(r.Path, Math.Min(1f, u + 0.02f)) - c; if (d.LengthSquared() < 1e-6f) { continue; }
 					d = Vector2.Normalize(new Vector2(-d.Y, d.X)) * 0.13f * w;
 					Line(Project(c - d, top), Project(c + d, top), rw, tc);
@@ -636,7 +638,7 @@ internal sealed class SonarView : IDisposable
 				float g = GroundAt(st.Pos) + 1f; Color c = st.Color;
 				float dim = st.Dim > 0f ? st.Dim : st.On ? 0.82f : 0.42f;
 				c.A = (byte)((st.Kind >= 2 ? a * bn * (st.Minimal ? 0.4f : 0.9f) : MathHelper.Clamp(a * dim * bn * (st.On ? 1.5f : 1.1f), 0f, 1f)) * 255f);
-				Line(Project(st.Pos, g), Project(st.Pos, MathHelper.Lerp(g, top - 12f * K, bn)), st.On || (st.Kind >= 2 && !st.Minimal) ? 4.9f * ui : MathHelper.Clamp(0.0606f * w * PixelsPerMap(st.Pos, top), 1.6f * ui, 4.9f * ui), c, 1f, 1f);   /* 粗細照網頁（直徑 .026 單位），拉遠會跟著變細；所在站、現在能去的站、展開的任務站維持原本的粗細 */
+				Line(Project(st.Pos, g), Project(st.Pos, MathHelper.Lerp(g, st.Foot > 0f ? Math.Max(g, Math.Min(st.Foot, top - 12f * K)) : top - 12f * K, bn)), st.On || (st.Kind >= 2 && !st.Minimal) ? 4.9f * ui : MathHelper.Clamp(0.0606f * w * PixelsPerMap(st.Pos, top), 1.6f * ui, 4.9f * ui), c, 1f, 1f);   /* 粗細照網頁（直徑 .026 單位），拉遠會跟著變細；所在站、現在能去的站、展開的任務站維持原本的粗細 */
 			}
 			Flush("Line");
 

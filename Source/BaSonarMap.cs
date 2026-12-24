@@ -724,14 +724,14 @@ internal static partial class BaSonarMap
 		{
 			Vector2 lp = D(l); if (Vector2.DistanceSquared(lp, camFocus) > reach * reach) { continue; }
 			if (!Vis(l)) { continue; }
-			if (!iconMade) { iconMade = EnsureFactionIcon(GameMain.Instance.GraphicsDevice, l.Faction?.Prefab); }
+			if (!iconMade) { iconMade = EnsureFactionIcon(GameMain.Instance.GraphicsDevice, l.Faction?.Prefab) || EnsureIconEdge(GameMain.Instance.GraphicsDevice, StationSprite(l)); }
 			if (m.endLocations.Contains(l) && l != m.endLocations[0]) { continue; }
 			bool near = neighbours.Contains(l), cur = l == here; marks.TryGetValue(l, out Mark mk);
 			// 顏色照網頁：所在＝淡青白、相鄰＝金、去過＝青綠、沒去過＝橘；有標記的照標記色
 			Color color = mk != null ? (mk.Kind == 2 ? mk.Tint : mk.Kind == 3 ? EventColor : AttackColor) : cur ? CurColor : l.Visited ? SeenColor : near ? NearColor : UnseenColor;   // 去過的站就是綠的（就算現在能回去），只是比較亮
 			// 任務／事件只在「現在能去的站點」（和所在站、遭襲、滑鼠指到的站、故事任務指派的站）顯示完整字牌，其他是極簡標記
 			bool full = mk != null && (mk.Kind == 4 || mk.Story || near || cur || m.HighlightedLocation == l || peek == l);
-			stations.Add(new SonarView.Station { Pos = lp, Color = color, Kind = mk?.Kind ?? 0, On = near || cur, Dim = near || cur ? 0.82f : l.Visited ? 0.5f : 0.26f, Minimal = mk != null && !full, Pop = FogPopScale(l) });
+			stations.Add(new SonarView.Station { Pos = lp, Color = color, Kind = mk?.Kind ?? 0, On = near || cur, Dim = near || cur ? 0.82f : l.Visited ? 0.5f : 0.26f, Minimal = mk != null && !full, Pop = FogPopScale(l), Foot = PostTop(l) });
 			if (Vector2.DistanceSquared(lp, camFocus) < view.Radius * view.Radius) { seeA = Math.Min(seeA, l.MapPosition.X); seeB = Math.Max(seeB, l.MapPosition.X); }
 			float lit = full ? 1f : mk != null ? NewsAmount(l) : 0f;                  // 新聞演到它、講到它時，極簡標記的字牌也展開
 			if (mk != null && lit > 0.01f)

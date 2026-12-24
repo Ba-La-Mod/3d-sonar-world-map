@@ -129,8 +129,81 @@ internal static partial class BaSonarMap
 		catch (Exception e) { BaLog.LogError("派系圖示照官方原圖：" + e.Message); }
 		return true;
 	}
+	// ───── 站點圖示的外形：航線、立柱停在圖示外緣，不伸進半透明的圖示裡 ─────
+	// 每張圖往 72 個方向各伸到多遠（亮的部分的凸包；圖自帶的黑影不算；圖示畫出來的大小＝1）。每一種站點圖做一次，別的模組的圖也一樣；做不出來的當成圓形
+	private static readonly Dictionary<Sprite, float[]> iconEdges = new Dictionary<Sprite, float[]>();
+	private static Sprite StationSprite(Location l) => l.Type == null ? null : l.IsCriticallyRadiated() ? l.Type.RadiationSprite ?? l.Type.Sprite : l.Type.Sprite;
+	private static bool EnsureIconEdge(GraphicsDevice device, Sprite s)   // 真的做了一張才回傳 true（一次更新最多做一張，不卡畫面）
+	{
+		if (s == null || iconEdges.ContainsKey(s)) { return false; }
+		iconEdges[s] = null;
+		try
+		{
+			if (s.Texture == null) { return true; }
+			Rectangle src = s.SourceRect; if (src.Width < 4 || src.Height < 4 || src.Width > 1024 || src.Height > 1024) { return true; }
+			iconEdges[s] = EdgeOf(ReadSprite(device, s), src.Width, src.Height, s.Origin, Math.Max(1f, Math.Max(s.size.X, s.size.Y)));
+		}
+		catch (Exception e) { BaLog.LogError("站點圖示外形照圓形算：" + e.Message); }
+		return true;
+	}
+	private static float[] EdgeOf(Color[] px, int w, int h, Vector2 origin, float size)
+	{
+		var far = new float[72]; bool any = false; int step = Math.Max(1, Math.Max(w, h) / 96);
+		for (int y = 0; y < h; y += step)
+		{
+			for (int x = 0; x < w; x += step)
+			{
+				Color c = px[y * w + x]; if (Math.Max(c.R, Math.Max(c.G, c.B)) * c.A < 60 * 255) { continue; }
+				any = true; Vector2 p = (new Vector2(x + 0.5f, y + 0.5f) - origin) / size;
+				for (int k = 0; k < 72; k++) { far[k] = Math.Max(far[k], p.X * edgeDir[k].X + p.Y * edgeDir[k].Y); }
+			}
+		}
+		if (!any) { return null; }
+		var r = new float[72];
+		for (int f = 0; f < 72; f++)
+		{
+			float m = 0.75f; for (int k = 0; k < 72; k++) { float e = edgeDir[k].X * edgeDir[f].X + edgeDir[k].Y * edgeDir[f].Y; if (e > 0.05f) { m = Math.Min(m, far[k] / e); } }
+			r[f] = m;
+		}
+		return r;
+	}
+	private static readonly Vector2[] edgeDir = EdgeDirs();
+	private static Vector2[] EdgeDirs() { var d = new Vector2[72]; for (int k = 0; k < 72; k++) { d[k] = new Vector2(MathF.Cos(k * MathHelper.TwoPi / 72f), MathF.Sin(k * MathHelper.TwoPi / 72f)); } return d; }
+	private static float EdgeAt(float[] edge, Vector2 d)   // 往 d 這個方向（畫面座標，y 往下），圖示伸到多遠
+	{
+		if (edge == null) { return 0.5f; }
+		float f = MathF.Atan2(d.Y, d.X) / MathHelper.TwoPi * 72f; if (f < 0f) { f += 72f; }
+		int i = (int)f; float t = f - i; return MathHelper.Lerp(edge[i % 72], edge[(i + 1) % 72], t);
+	}
+	// 站點圖示現在畫在哪、多大（像素）；沒畫出來的回傳 false
+	private static bool IconBox(Location l, out Vector2 at, out float px, out float gap, out float[] edge)
+	{
+		Vector2 real = D(l); float bn = view.BornAt(real), K = view.PinScale, unit = SonarView.W * view.PixelsPerMap(real, view.TopH);
+		at = view.Project(real, view.TopH + 0.1f * SonarView.W * K); px = IconUnits(l, bn) * unit * NewsPose(l).scale; gap = 0.06f * K * unit; edge = null;
+		if (bn <= 0f || px <= 0f || view.EdgeAt(real) <= 0f) { return false; }
+		if (StationSprite(l) is Sprite s) { iconEdges.TryGetValue(s, out edge); }
+		return true;
+	}
+	// 航線從站點 l 出發，走到比例多少才離開 l 的圖示（照畫面上看到的樣子算，鏡頭轉動也對）；back＝這條航線的終點是 l
+	private static float RouteCut(Location l, Vector2[] path, bool back)
+	{
+		if (!IconBox(l, out Vector2 at, out float px, out float gap, out float[] edge)) { return 0f; }
+		bool In(float t) { Vector2 d = view.Project(SonarView.PathAt(path, back ? 1f - t : t), view.TopH) - at; return d.Length() < EdgeAt(edge, d) * px + gap; }
+		if (In(0.5f)) { return 0.5f; }
+		float lo = 0f, hi = 0.5f; for (int n = 0; n < 8; n++) { float m = (lo + hi) * 0.5f; if (In(m)) { lo = m; } else { hi = m; } }
+		return hi;
+	}
+	// 立柱頂端的高度：停在圖示下緣
+	private static float PostTop(Location l)
+	{
+		if (!IconBox(l, out _, out float px, out float gap, out float[] edge)) { return 0f; }
+		float down = EdgeAt(edge, Vector2.UnitY) * px + gap, per = view.PixelsPerMap(D(l), view.TopH) * Math.Max(0.2f, MathF.Cos(view.Pitch));
+		return Math.Max(1f, view.TopH + 0.1f * SonarView.W * view.PinScale - down / per);
+	}
+
 	private static void DisposeIcons()
 	{
+		iconEdges.Clear();
 		foreach (FactionIcon i in factionIcons.Values) { i?.Tex?.Dispose(); }
 		factionIcons.Clear(); newsCore?.Dispose(); newsHalo?.Dispose(); newsCore = newsHalo = null;
 	}
