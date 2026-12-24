@@ -1,6 +1,6 @@
 # 3D Sonar World Map 立體聲納世界地圖
 
-Source code of the Barotrauma mod **3D Sonar World Map** (version 0.3.5).
+Source code of the Barotrauma mod **3D Sonar World Map** (version 0.3.6).
 
 - Steam Workshop: https://steamcommunity.com/sharedfiles/filedetails/?id=3857813694
 - Try it in your browser: https://ba-sonar-map.pages.dev/
@@ -30,7 +30,7 @@ This mod was made with the help of AI.
 
 ---
 
-潛淵症模組「立體聲納世界地圖」的原始碼（0.3.5 版）。遊戲對所有含程式碼的模組都會跳出警告，原始碼公開在這裡讓任何人都能檢查。
+潛淵症模組「立體聲納世界地圖」的原始碼（0.3.6 版）。遊戲對所有含程式碼的模組都會跳出警告，原始碼公開在這裡讓任何人都能檢查。
 
 - 只改自己畫面上的戰役大地圖，純客戶端。
 - 支援 Windows 和 Linux。Linux 是測試版：只做過離線檢查，還沒在真正的 Linux 電腦上跑過。
