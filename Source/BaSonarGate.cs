@@ -47,13 +47,13 @@ internal static partial class BaSonarMap
 	private static void DrawGateNames(SpriteBatch sb, Vector2 at, float ui, float k, float dg)
 	{
 		if (gateV <= 0.01f) { return; }
-		foreach (var (l, c) in gateNames)
+		foreach (var (l, c0) in gateNames)
 		{
 			if (!Vis(l)) { continue; }
 			Vector2 real = D(l); float o = gateV * view.EdgeAt(real) * view.BornAt(real); if (o <= 0.02f) { continue; }
 			float K = view.PinScale, un = (l == shownHere ? 1.5f : 1.25f) * K * NewsPose(l).scale, hx = (un * 0.36f + 0.04f * K) * SonarView.W * view.PixelsPerMap(real, view.TopH);
 			Vector2 A = at + view.Project(real, view.TopH + 0.1f * SonarView.W * K) + new Vector2(hx, -hx), B = A + new Vector2(dg, -dg);
-			var (text, units) = NameText(l.DisplayName?.Value ?? ""); bool plain = c.R > 250 && c.G > 250 && c.B > 250;   // DLC 給白色＝一般站；玩家自己的哨站給站點的顏色
+			var (text, units) = NameText(l.DisplayName?.Value ?? ""); Color c = IsMine(l) ? OwnColor(l) : c0; bool plain = c.R > 250 && c.G > 250 && c.B > 250;   // DLC 給白色＝一般站；玩家自己的哨站給站點的顏色
 			NameCard(sb, B, k, text, units, plain ? GateText : c, o); Branch(sb, A, B, B + new Vector2(NameWidth(units) * k, 0f), 3.2f * ui, plain ? GateLine : c, o);
 		}
 	}

@@ -193,7 +193,8 @@ internal static partial class BaSonarMap
 	// ───── 原版圖示：照網頁染色、照透視縮放、桌緣外淡出、開機時從上方落下 ─────
 	// 站點自己的顏色：原版、DLC、別的模組給什麼就用什麼（一般站綠、廢棄站和敵對站紅、玩家自己的哨站淺綠），不另外列清單（12-22：漏了也不會錯）
 	private static readonly Color PlainColor = new Color(128, 206, 175);
-	private static Color OwnColor(Location l) => l.OverrideIconColor ?? l.Type.SpriteColor;
+	private static bool IsMine(Location l) => l?.Type?.ShowOffScreenIndicator ?? false;   // 玩家自己的哨站（DLC）
+	private static Color OwnColor(Location l) => l.OverrideIconColor ?? (IsMine(l) && l.Type.SpriteColor == PlainColor ? Color.LightGreen : l.Type.SpriteColor);   // DLC 只在接管那一刻給淺綠，讀檔後就沒了：照站點類型補回來（不變暗）
 	// 新聞站點的演出、派系小圖示：BaSonarIcons.cs
 	private static Location shortLoc; private static float shortA = 1f, shortPx, shortBase, iconLastBase, iconLastRot; private static Vector2 shortPos;   // 最後一個真的畫出來的站點圖示（DLC 捷徑小門要貼在它右下角）。shortPx＝畫出來多大；shortBase＝不算所在站和滑鼠指到的放大（原版只放大站點圖示，傳送門和別的外掛拿到的大小不變；12-22：「原版的這三個圖標真的大小都一樣?」查出來的）
 	private static int iconCursor, rectCursor; private static Location iconLast, iconHidden; private static float iconLastPx, iconLastA; private static Vector2 iconLastPos;
@@ -227,7 +228,7 @@ internal static partial class BaSonarMap
 			var (grow, tilt, dye) = NewsPose(l);                                    // 新聞的光撞上圖示：脹大、輕輕歪一下、變成標記的顏色
 			Vector2 p = mapRectAt + view.Project(real, h); float px = units * SonarView.W * view.PixelsPerMap(real, view.TopH) * grow;
 			Color own = OwnColor(l), tint = !cur && !been ? (on ? Color.White : new Color(220, 230, 227)) : cur && own == PlainColor ? new Color(159, 240, 212) : own;
-			float show = MathHelper.Lerp(hot ? 1f : been ? 0.8f : 0.45f, 1f, NewsAmount(l));   // 新聞講到它的時候變成全亮
+			float show = MathHelper.Lerp(hot || (been && IsMine(l)) ? 1f : been ? 0.8f : 0.45f, 1f, NewsAmount(l));   // 新聞講到它的時候變成全亮
 			float alpha = a * show * bn * pa; if (dye > 0.003f) { tint = Color.Lerp(tint, NewsColor(l), dye); }
 			DrawNewsBeam(sb, l, real, a * bn * pa * show); rot += tilt;
 			s.Draw(sb, p, tint * alpha, rot, px / Math.Max(1f, Math.Max(s.size.X, s.size.Y)), fx, depth);

@@ -537,7 +537,7 @@ internal static partial class BaSonarMap
 			return MathHelper.Lerp(indexTable[i], indexTable[i + 1], f - i);
 		};
 		var number = new Dictionary<Location, int>(); foreach (Location l in m.Locations) { number[l] = number.Count; }
-		layout = new SnakeLayout(m.Width, m.Height, SonarView.W, number.Keys.Select(l => l.MapPosition).ToArray(), m.Connections.Where(c => number.ContainsKey(c.Locations[0]) && number.ContainsKey(c.Locations[1])).Select(c => (number[c.Locations[0]], number[c.Locations[1]])).ToArray());
+		layout = new SnakeLayout(m.Width, m.Height, SonarView.W, number.Keys.Select(l => l.MapPosition).ToArray(), m.Connections.Where(c => number.ContainsKey(c.Locations[0]) && number.ContainsKey(c.Locations[1])).Select(c => (number[c.Locations[0]], number[c.Locations[1]])).ToArray(), SnakeLayout.Pick(m.Seed, number.Keys.Max(l => l.MapPosition.X) - number.Keys.Min(l => l.MapPosition.X), m.Height));
 		disp.Clear(); camSynced = false;
 		var fieldStations = new List<(Vector2, float, int)>();
 		foreach (var (l, i) in number) { Vector2 d = layout.Placed(i); disp[l] = d; fieldStations.Add((d, l.MapPosition.X, Math.Clamp((int)(l.MapPosition.X / (m.Width / 6f)), 0, 4))); }
